@@ -77,3 +77,51 @@ fn status_json_succeeds_without_running_daemon() -> Result<(), Box<dyn std::erro
     assert!(parsed.get("hints").is_some());
     Ok(())
 }
+
+#[test]
+fn service_install_and_uninstall_respects_xdg_config_home() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    Command::cargo_bin("jobshift")?
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args([
+            "service",
+            "install",
+            "--binary",
+            "/usr/local/bin/jobshift",
+            "--no-reload",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("jobshiftd.service"));
+
+    assert!(dir.path().join("systemd/user/jobshiftd.service").exists());
+    assert!(dir.path().join("systemd/user/batch.slice").exists());
+
+    Command::cargo_bin("jobshift")?
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["service", "uninstall", "--no-reload"])
+        .assert()
+        .success();
+
+    assert!(!dir.path().join("systemd/user/jobshiftd.service").exists());
+    Ok(())
+}
+
+#[test]
+fn game_status_json_outputs_structured_state() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args(["game-status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output)?;
+    assert!(parsed.get("paused").is_some());
+    assert!(parsed.get("matching_jobs").is_some());
+    Ok(())
+}

@@ -1,9 +1,22 @@
-use crate::config::Config;
+use crate::config::{Config, home_dir};
+use crate::error::{Error, Result};
+use crate::system::LinuxSystem;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedUnit {
     pub relative_path: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallReport {
+    pub written_units: Vec<PathBuf>,
+    pub pueue_updated: bool,
+    pub daemon_reloaded: bool,
+    pub service_enabled: bool,
 }
 
 pub fn render_systemd_units(cfg: &Config, binary_path: &str) -> Vec<RenderedUnit> {
@@ -67,6 +80,100 @@ pub fn render_pueue_shell_snippet(binary_path: &str) -> String {
     )
 }
 
+pub fn config_root_dir() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home_dir().join(".config"))
+}
+
+pub fn install_units_to_dir(
+    cfg: &Config,
+    binary_path: &str,
+    config_root: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for unit in render_systemd_units(cfg, binary_path) {
+        let dest = config_root.join(&unit.relative_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|source| Error::WriteFile {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(&dest, &unit.content).map_err(|source| Error::WriteFile {
+            path: dest.clone(),
+            source,
+        })?;
+        written.push(dest);
+    }
+    Ok(written)
+}
+
+pub fn uninstall_units_from_dir(cfg: &Config, config_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for unit in render_systemd_units(cfg, "") {
+        let dest = config_root.join(&unit.relative_path);
+        if dest.exists() {
+            fs::remove_file(&dest)?;
+            removed.push(dest);
+        }
+    }
+    Ok(removed)
+}
+
+pub fn install_services(
+    cfg: &Config,
+    binary_path: &str,
+    enable: bool,
+    reload: bool,
+) -> Result<InstallReport> {
+    let root = config_root_dir();
+    let written_units = install_units_to_dir(cfg, binary_path, &root)?;
+    let mut daemon_reloaded = false;
+    let mut service_enabled = false;
+
+    if reload {
+        run_systemctl(&["--user", "daemon-reload"])?;
+        daemon_reloaded = true;
+    }
+    if enable {
+        run_systemctl(&["--user", "enable", "--now", "jobshiftd.service"])?;
+        service_enabled = true;
+    }
+
+    Ok(InstallReport {
+        written_units,
+        pueue_updated: false,
+        daemon_reloaded,
+        service_enabled,
+    })
+}
+
+pub fn uninstall_services(cfg: &Config, reload: bool) -> Result<Vec<PathBuf>> {
+    if reload {
+        let _ = run_systemctl(&["--user", "disable", "--now", "jobshiftd.service"]);
+    }
+    let removed = uninstall_units_from_dir(cfg, &config_root_dir())?;
+    if reload {
+        run_systemctl(&["--user", "daemon-reload"])?;
+    }
+    Ok(removed)
+}
+
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let out = Command::new("systemctl")
+        .args(args)
+        .envs(LinuxSystem::user_env())
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::CommandFailed {
+            cmd: format!("systemctl {}", args.join(" ")),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +190,22 @@ mod tests {
                 .content
                 .contains("ExecStart=/usr/local/bin/jobshift daemon")
         );
+    }
+
+    #[test]
+    fn installs_and_uninstalls_units_into_target_dir() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let written = install_units_to_dir(&cfg, "/usr/local/bin/jobshift", dir.path())?;
+        assert_eq!(written.len(), 4);
+        for p in &written {
+            assert!(p.exists());
+        }
+        let removed = uninstall_units_from_dir(&cfg, dir.path())?;
+        assert_eq!(removed.len(), 4);
+        for p in &written {
+            assert!(!p.exists());
+        }
+        Ok(())
     }
 }

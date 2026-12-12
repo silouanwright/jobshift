@@ -1,0 +1,6 @@
+#!/bin/bash
+# Backwards-compatible shim for legacy batch-run -> jobshift exec --dispatch
+set -eu
+case "${1:-}" in -h|--help) exec jobshift exec --help ;; esac
+[ $# -eq 1 ] || { echo "usage: batch-run COMMAND-STRING" >&2; exit 2; }
+exec jobshift exec --dispatch "$1"

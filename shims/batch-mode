@@ -1,0 +1,9 @@
+#!/bin/bash
+# Backwards-compatible shim for legacy batch-mode -> jobshift status / mode
+set -eu
+case "${1:-}" in
+  -h|--help) exec jobshift mode --help ;;
+  "") exec jobshift status ;;
+  low|full|auto) exec jobshift mode "$@" ;;
+  *) echo "usage: batch-mode [low|full|auto] [DURATION]" >&2; exit 2 ;;
+esac

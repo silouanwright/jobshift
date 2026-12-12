@@ -78,3 +78,11 @@ stop_services = []
 [game.pueue_groups]
 gpu = "requeue"
 cpu = "requeue"
+
+[status_hook]
+interval_seconds = 60
+# Optional path to export full JSON status periodically
+# export_json_path = "/path/to/status/jobs.json"
+# Optional command run periodically (e.g. to refresh a dashboard)
+# command = "/home/user/.local/bin/my-dashboard-refresh"
+

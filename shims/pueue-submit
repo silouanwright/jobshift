@@ -1,0 +1,39 @@
+#!/bin/bash
+# Backwards-compatible shim for legacy pueue-submit scripts -> jobshift submit
+set -eu
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --class)
+      if [ "${2:-}" = priority ]; then
+        args+=(--priority)
+      else
+        args+=(--class "${2:-}")
+      fi
+      shift 2
+      ;;
+    --priority)
+      args+=(--order "${2:-}")
+      shift 2
+      ;;
+    --after)
+      args+=(--after "${2:-}")
+      shift 2
+      ;;
+    -h|--help)
+      exec jobshift submit --help
+      ;;
+    -*)
+      echo "usage: pueue-submit [--class background|priority] [--priority N] [--after ID]... GROUP LABEL [--] command [args ...]" >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+[ $# -ge 3 ] || { echo "usage: pueue-submit [--class background|priority] [--priority N] [--after ID]... GROUP LABEL [--] command [args ...]" >&2; exit 2; }
+group=$1 label=$2; shift 2
+if [ "$1" = -- ]; then shift; fi
+[ $# -ge 1 ] || { echo "usage: pueue-submit ... command [args ...]" >&2; exit 2; }
+exec jobshift submit "${args[@]}" "$group" "$label" -- "$@"

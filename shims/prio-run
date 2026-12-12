@@ -1,0 +1,6 @@
+#!/bin/bash
+# Backwards-compatible shim for legacy prio-run -> jobshift exec --priority
+set -eu
+case "${1:-}" in -h|--help) exec jobshift exec --help ;; esac
+[ "${1:-}" = -- ] && shift
+exec jobshift exec --priority -- "$@"

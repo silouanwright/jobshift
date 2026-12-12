@@ -1,0 +1,5 @@
+#!/bin/bash
+# Backwards-compatible shim for legacy pueue-priority -> jobshift priority
+set -eu
+case "${1:-}" in -h|--help) exec jobshift priority --help ;; esac
+exec jobshift priority "$@"

@@ -13,8 +13,11 @@ use crate::governor::{
 };
 use crate::gpu::{self, GpuProvider, LinuxGpuProvider};
 use crate::idle::{LinuxIdleProvider, record_input_signal};
-use crate::service::{render_pueue_shell_snippet, render_systemd_units};
-use crate::system::LinuxSystem;
+use crate::service::{
+    install_services, render_pueue_shell_snippet, render_systemd_units, uninstall_services,
+};
+use crate::system::{LinuxSystem, SystemInterface};
+use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::fs;
@@ -99,6 +102,13 @@ pub enum Commands {
 
     /// Check and start a managed container only if no game is running or holding it
     MayStart { container: String },
+
+    /// Inspect live game detection state and held groups/containers/services
+    GameStatus {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Run the unified governor + game-guard daemon loop (jobshiftd.service)
     Daemon,
@@ -212,9 +222,27 @@ pub struct ExecArgs {
 pub enum ServiceAction {
     /// Print generated systemd slices, jobshiftd.service, pueued drop-in, and pueue.yml snippet
     Render {
+        /// Binary path to embed in ExecStart (defaults to %h/.local/bin/jobshift)
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    /// Write systemd user slices and units under ~/.config/systemd/user/
+    Install {
         /// Binary path to embed in ExecStart (defaults to current executable or %h/.local/bin/jobshift)
         #[arg(long)]
         binary: Option<String>,
+        /// Enable and start jobshiftd.service after writing units
+        #[arg(long)]
+        enable: bool,
+        /// Skip systemctl --user daemon-reload
+        #[arg(long)]
+        no_reload: bool,
+    },
+    /// Disable jobshiftd.service and remove generated unit files
+    Uninstall {
+        /// Skip systemctl --user disable/daemon-reload
+        #[arg(long)]
+        no_reload: bool,
     },
 }
 
@@ -299,6 +327,40 @@ pub fn run(cli: Cli) -> Result<()> {
                 print!("{}", render_pueue_shell_snippet(&bin));
                 Ok(())
             }
+            ServiceAction::Install {
+                binary,
+                enable,
+                no_reload,
+            } => {
+                let bin = binary.unwrap_or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "%h/.local/bin/jobshift".to_string())
+                });
+                let report = install_services(&cfg, &bin, enable, !no_reload)?;
+                for p in &report.written_units {
+                    println!("installed {}", p.display());
+                }
+                if report.daemon_reloaded {
+                    println!("reloaded systemd user daemon");
+                }
+                if report.service_enabled {
+                    println!("enabled and started jobshiftd.service");
+                }
+                println!(
+                    "\nAdd this to ~/.config/pueue/pueue.yml under `daemon:` (if not already set):"
+                );
+                print!("{}", render_pueue_shell_snippet(&bin));
+                Ok(())
+            }
+            ServiceAction::Uninstall { no_reload } => {
+                let removed = uninstall_services(&cfg, !no_reload)?;
+                for p in &removed {
+                    println!("removed {}", p.display());
+                }
+                Ok(())
+            }
         },
         Commands::Signal { state } => {
             let label = match state {
@@ -349,6 +411,35 @@ pub fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::GameStatus { json } => {
+            use crate::game::GameDetector;
+            let detector = LinuxGameDetector::new(&cfg.game)?;
+            let hold = game::GameHoldState::load(&paths, &sys.boot_id());
+            let detected = detector.detect_game();
+            let matching_jobs = detector.matching_unmanaged_job_pids();
+            if json {
+                let payload = serde_json::json!({
+                    "game": detected,
+                    "matching_jobs": matching_jobs,
+                    "paused": hold,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("game: {}", detected.as_deref().unwrap_or("none"));
+                println!("held_active: {}", hold.is_active());
+                if !hold.groups.is_empty() {
+                    let names: Vec<&str> = hold.groups.iter().map(|g| g.group.as_str()).collect();
+                    println!("held_groups: {}", names.join(", "));
+                }
+                if !hold.stopped_containers.is_empty() {
+                    println!("stopped_containers: {}", hold.stopped_containers.join(", "));
+                }
+                if !matching_jobs.is_empty() {
+                    println!("matching_unmanaged_jobs: {:?}", matching_jobs);
+                }
+            }
+            Ok(())
+        }
         Commands::Recover { dry_run } => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
             let res = recover_after_boot(&paths, &backend, &sys, &detector, dry_run)?;
@@ -372,12 +463,26 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Daemon => {
             let now = now_secs();
             let interval = cfg.interval_seconds.max(1);
+            let hook_cfg = cfg.status_hook.clone();
+            let hook_paths = paths.clone();
+            let hook_cfg_full = cfg.clone();
+            let hook_backend = backend.clone();
             let idle = LinuxIdleProvider::new(cfg.idle.provider.clone(), paths.clone(), now);
             let detector = LinuxGameDetector::new(&cfg.game)?;
             let mut gov = Governor::new(cfg, paths, backend, sys, idle, detector, now);
+            let mut last_hook: u64 = 0;
             eprintln!("jobshiftd: started (interval {}s)", interval);
             loop {
-                gov.tick(now_secs());
+                let tick_now = now_secs();
+                gov.tick(tick_now);
+                run_status_hook_if_due(
+                    &hook_cfg,
+                    &hook_cfg_full,
+                    &hook_paths,
+                    &hook_backend,
+                    tick_now,
+                    &mut last_hook,
+                );
                 std::thread::sleep(Duration::from_secs(interval));
             }
         }
@@ -487,8 +592,7 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
             .first()
             .ok_or_else(|| Error::Usage("exec --dispatch requires one command string".into()))?;
         // Spawn priority tasks directly into prio.slice from outside batch.slice (2026-12-06 fix).
-        let is_priority =
-            cmd_str.starts_with("jobshift exec --priority") || cmd_str.starts_with("prio-run ");
+        let is_priority = is_priority_dispatch_command(cmd_str);
         let slice = args.slice.as_deref().unwrap_or(if is_priority {
             &cfg.slices.priority
         } else {
@@ -778,7 +882,16 @@ pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
     }
 
     match &status.override_active {
-        Some(ov) => writeln!(w, "override: {} (until epoch {})", ov.mode, ov.until)?,
+        Some(ov) => {
+            let until = DateTime::<Utc>::from_timestamp(ov.until as i64, 0)
+                .map(|dt| {
+                    dt.with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| ov.until.to_string());
+            writeln!(w, "override: {} until {until}", ov.mode)?;
+        }
         None => writeln!(w, "override: none (auto)")?,
     }
 
@@ -786,6 +899,55 @@ pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
         writeln!(w, "hint: {hint}")?;
     }
     Ok(())
+}
+
+pub fn is_priority_dispatch_command(cmd_str: &str) -> bool {
+    let trimmed = cmd_str.trim_start();
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    if bin == "prio-run" {
+        return true;
+    }
+    if bin == "jobshift" && parts.next() == Some("exec") && parts.take(4).any(|a| a == "--priority")
+    {
+        return true;
+    }
+    false
+}
+
+fn run_status_hook_if_due<B: QueueBackend>(
+    hook: &crate::config::StatusHookConfig,
+    cfg: &Config,
+    paths: &StatePaths,
+    backend: &B,
+    now: u64,
+    last_run: &mut u64,
+) {
+    if hook.export_json_path.is_none() && hook.command.is_none() {
+        return;
+    }
+    if now.saturating_sub(*last_run) < hook.interval_seconds.max(5) {
+        return;
+    }
+    *last_run = now;
+    if let Some(ref dest) = hook.export_json_path {
+        let status = build_status(cfg, paths, backend, now);
+        if let Err(e) = crate::config::write_json_atomic(dest, &status) {
+            eprintln!("jobshiftd: status hook json export failed: {e}");
+        }
+    }
+    if let Some(ref cmd) = hook.command {
+        let res = Command::new("sh")
+            .args(["-c", cmd])
+            .envs(LinuxSystem::user_env())
+            .output();
+        if let Err(e) = res {
+            eprintln!("jobshiftd: status hook command failed: {e}");
+        }
+    }
 }
 
 pub fn now_secs() -> u64 {
@@ -859,5 +1021,20 @@ mod tests {
             command: vec!["echo".into()],
         };
         assert!(plan_submission(&cfg, &args).is_err());
+    }
+
+    #[test]
+    fn detects_priority_dispatch_commands() {
+        assert!(is_priority_dispatch_command(
+            "jobshift exec --priority -- cargo test"
+        ));
+        assert!(is_priority_dispatch_command(
+            "/home/u/.local/bin/jobshift exec --priority -- cargo test"
+        ));
+        assert!(is_priority_dispatch_command("prio-run -- cargo test"));
+        assert!(!is_priority_dispatch_command(
+            "jobshift exec --vram 6G -- kraken"
+        ));
+        assert!(!is_priority_dispatch_command("echo hello"));
     }
 }

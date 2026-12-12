@@ -23,6 +23,7 @@ pub struct Config {
     pub idle: IdleConfig,
     pub gpu: GpuConfig,
     pub game: GameConfig,
+    pub status_hook: StatusHookConfig,
 }
 
 impl Default for Config {
@@ -44,6 +45,7 @@ impl Default for Config {
             idle: IdleConfig::default(),
             gpu: GpuConfig::default(),
             game: GameConfig::default(),
+            status_hook: StatusHookConfig::default(),
         }
     }
 }
@@ -291,6 +293,24 @@ impl Default for GameConfig {
             stop_containers: Vec::new(),
             stop_services: Vec::new(),
             pueue_groups,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StatusHookConfig {
+    pub interval_seconds: u64,
+    pub export_json_path: Option<PathBuf>,
+    pub command: Option<String>,
+}
+
+impl Default for StatusHookConfig {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 60,
+            export_json_path: None,
+            command: None,
         }
     }
 }

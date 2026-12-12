@@ -1,0 +1,22 @@
+#!/bin/bash
+# Backwards-compatible shim for legacy game-guard -> jobshift may-start / game-status
+set -eu
+case "${1:-}" in
+  --may-start)
+    [ $# -ge 2 ] || { echo "usage: game-guard --may-start NAME" >&2; exit 2; }
+    exec jobshift may-start "$2"
+    ;;
+  --status)
+    exec jobshift game-status --json
+    ;;
+  --resume-now)
+    exec jobshift release
+    ;;
+  -h|--help)
+    exec jobshift game-status --help
+    ;;
+  *)
+    echo "game-guard is now handled by jobshiftd (use jobshift status / game-status / may-start)" >&2
+    exit 2
+    ;;
+esac
