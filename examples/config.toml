@@ -1,0 +1,80 @@
+# JobShift configuration (~/.config/jobshift/config.toml)
+
+interval_seconds = 5
+active_within_seconds = 300
+settle_seconds = 30
+override_default = "4h"
+backend_timeout_seconds = 10
+unresponsive_ticks = 2
+
+[groups]
+background = "cpu"
+gpu = "gpu"
+default = "default"
+priority = ["prio"]
+priority_level = 10
+default_slots = 2
+priority_slots = 3
+gpu_slots = 1
+
+[slices]
+batch = "batch.slice"
+priority = "prio.slice"
+batch_memory_max = "20G"
+batch_memory_swap_max = "14G"
+priority_memory_high = "16G"
+
+[slots]
+priority = 2
+active = 4
+idle = 8
+idle_max = 12
+
+[memory_high]
+priority = "8G"
+active = "10G"
+idle = "18G"
+
+[prio_cpu_weight]
+game = 20
+normal = 100
+
+[memory]
+shrink_below_available_gb = 3.0
+grow_above_available_gb = 8.0
+shrink_above_pressure = 40.0
+adjust_every_seconds = 60
+
+[evict]
+below_available_gb = 2.0
+priority_below_available_gb = 6.0
+above_pressure = 25.0
+every_seconds = 20
+
+[idle]
+# auto | signal | dbus | hyprland | headless
+provider = "auto"
+
+[gpu]
+# auto | amd | nvidia | none
+provider = "auto"
+desktop_reserve = "1536M"
+# Optional explicit AMD DRM card path (auto-detected if omitted)
+# sysfs_device = "/sys/class/drm/card1/device"
+
+[game]
+enabled = true
+use_gamemode_dbus = true
+resume_after_seconds = 30
+notify = true
+# Match only real game binaries, never persistent launchers
+games = []
+# Optional non-queued heavy process patterns to SIGSTOP during games
+jobs = []
+containers = []
+stop_containers = []
+stop_services = []
+
+[game.pueue_groups]
+gpu = "requeue"
+cpu = "requeue"

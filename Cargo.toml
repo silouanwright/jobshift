@@ -1,0 +1,24 @@
+[package]
+name = "jobshift"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop-aware Linux job orchestrator: background/priority lanes, cgroups v2 & PSI memory eviction, GPU VRAM gating, and game preemption"
+license = "MIT"
+repository = "https://github.com/silouanwright/jobshift"
+keywords = ["linux", "systemd", "cgroups", "pueue", "gpu"]
+categories = ["command-line-utilities", "os::linux-apis"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "wrap_help"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"

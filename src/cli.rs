@@ -1,0 +1,863 @@
+use crate::backend::{
+    AddTaskRequest, GroupStatus, PueueCliBackend, QueueBackend, QueueSnapshot, TaskState,
+    shell_join,
+};
+use crate::config::{
+    Config, StatePaths, default_config_path, parse_duration_secs, parse_size_bytes,
+};
+use crate::error::{Error, Result};
+use crate::game::{self, LinuxGameDetector};
+use crate::governor::{
+    Governor, StatusReport, active_override, clear_mode_override, recover_after_boot,
+    set_mode_override,
+};
+use crate::gpu::{self, GpuProvider, LinuxGpuProvider};
+use crate::idle::{LinuxIdleProvider, record_input_signal};
+use crate::service::{render_pueue_shell_snippet, render_systemd_units};
+use crate::system::LinuxSystem;
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SUBMIT_AFTER_HELP: &str = "\
+LANE DECISION TABLE (choose before submitting):
+  Bulk backfill nobody is waiting on (OCR batches, training, long narration)
+    -> default background class (runs in batch.slice at idle CPU weight, scales 2..12)
+  Interactive work a user or agent is waiting on (~<= 1 hour: builds, tests, single-book OCR)
+    -> --priority (dedicated prio lane with its own slots; immediately throttles background)
+  Multi-hour higher-importance background work
+    -> background class with --order N (orders waiting queue without starving background slots)
+
+RULES:
+  - Never bypass jobshift just because the background queue is long: use --priority when waiting.
+  - Pick GROUP by scarcest resource: anything touching the GPU goes in 'gpu', even if mostly CPU.
+  - Background and GPU jobs must resume cleanly from disk (games, memory pressure, or priority GPU jobs may kill and requeue them).
+
+EXAMPLES:
+  jobshift submit cpu ocr-PG002 -- env OMP_NUM_THREADS=3 ./gap_ocr.sh PG002
+  jobshift submit --priority cpu run-tests -- cargo test
+  jobshift submit gpu tts-book --vram 11G --container tts-bakeoff -- ./record.sh";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "jobshift",
+    version,
+    about = "Desktop-aware Linux job orchestrator over pueue and systemd user slices",
+    long_about = "Desktop-aware Linux job orchestrator over pueue and systemd user slices.\n\nRuns heavy background jobs at idle priority while protecting interactive desktop responsiveness, priority fast-lane jobs, RAM/PSI headroom, GPU VRAM, and gaming sessions."
+)]
+pub struct Cli {
+    /// Path to config.toml (defaults to ~/.config/jobshift/config.toml or $JOBSHIFT_CONFIG)
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
+    #[command(after_long_help = SUBMIT_AFTER_HELP)]
+    Submit(SubmitArgs),
+
+    /// Show live governor mode, memory/PSI pressure, lane capacity, and hints
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Temporarily override governor mode (low | full | auto)
+    Mode {
+        #[arg(value_enum)]
+        mode: OverrideModeArg,
+        /// Duration such as 30m, 4h, 1d (defaults to config override_default)
+        duration: Option<String>,
+    },
+
+    /// Receive desktop idle/active signal from hypridle, swayidle, or a session hook
+    Signal {
+        #[arg(value_enum)]
+        state: SignalArg,
+    },
+
+    /// Set waiting-queue priority order for queued or stashed tasks
+    Priority {
+        /// Numeric priority (higher starts sooner; >= priority_level marks priority in cpu/gpu)
+        level: i32,
+        /// One or more task IDs
+        #[arg(required = true)]
+        ids: Vec<usize>,
+    },
+
+    /// Execute a command directly inside the target systemd slice and optional GPU/container gate
+    Exec(ExecArgs),
+
+    /// Check and start a managed container only if no game is running or holding it
+    MayStart { container: String },
+
+    /// Run the unified governor + game-guard daemon loop (jobshiftd.service)
+    Daemon,
+
+    /// Release paused/evicted tasks and restore idle limits (called on daemon stop)
+    Release,
+
+    /// Requeue tasks killed by shutdown/reboot and resume auto-paused groups
+    Recover {
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Manage systemd user units and pueue integration snippets
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+
+    /// Manage JobShift configuration
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum JobClass {
+    Background,
+    Priority,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum OverrideModeArg {
+    Low,
+    Full,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum SignalArg {
+    Idle,
+    Active,
+}
+
+#[derive(Debug, Parser)]
+pub struct SubmitArgs {
+    /// Shortcut for --class priority (interactive work someone is waiting on, ~<=1h)
+    #[arg(long)]
+    pub priority: bool,
+
+    /// Explicit job class (default: background)
+    #[arg(long, value_enum)]
+    pub class: Option<JobClass>,
+
+    /// Waiting-queue order within the group (higher starts sooner)
+    #[arg(long = "order", alias = "priority-level")]
+    pub order: Option<i32>,
+
+    /// Start only after the given task ID succeeds (repeatable)
+    #[arg(long = "after")]
+    pub after: Vec<usize>,
+
+    /// Reserve VRAM and cap PyTorch allocator (e.g. 6G, 11G) for GPU jobs
+    #[arg(long)]
+    pub vram: Option<String>,
+
+    /// Start this Docker container via game-safe lock before the job and stop it on exit
+    #[arg(long)]
+    pub container: Option<String>,
+
+    /// Resource group: gpu, cpu, prio, or default
+    pub group: String,
+
+    /// Stable deduplication label (e.g. ocr-PG002, run-tests)
+    pub label: String,
+
+    /// Command and arguments to execute
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+pub struct ExecArgs {
+    /// Internal pueue shell_command dispatcher mode (takes one shell command string)
+    #[arg(long)]
+    pub dispatch: bool,
+
+    /// Explicit target slice (defaults to batch.slice, or prio.slice with --priority)
+    #[arg(long)]
+    pub slice: Option<String>,
+
+    /// Run in prio.slice (normal CPU weight, outside batch memory cap)
+    #[arg(long)]
+    pub priority: bool,
+
+    /// Wait for free VRAM + desktop reserve and set PYTORCH_ALLOC_CONF
+    #[arg(long)]
+    pub vram: Option<String>,
+
+    /// Coordinate Docker container lifecycle through game-guard lock
+    #[arg(long)]
+    pub container: Option<String>,
+
+    /// Command and arguments
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceAction {
+    /// Print generated systemd slices, jobshiftd.service, pueued drop-in, and pueue.yml snippet
+    Render {
+        /// Binary path to embed in ExecStart (defaults to current executable or %h/.local/bin/jobshift)
+        #[arg(long)]
+        binary: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Write default config.toml (refuses to overwrite unless --force is passed)
+    Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print effective configuration path
+    Path,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CombinedStatus {
+    pub governor: Option<StatusReport>,
+    pub governor_stale_seconds: Option<u64>,
+    pub override_active: Option<crate::governor::ModeOverride>,
+    pub lanes: Option<LaneSummary>,
+    pub hints: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LaneSummary {
+    pub background_group: String,
+    pub background_running: usize,
+    pub background_paused: usize,
+    pub background_queued: usize,
+    pub background_slots: usize,
+    pub priority_group: String,
+    pub priority_active: usize,
+    pub priority_slots: usize,
+    pub gpu_group: String,
+    pub gpu_active: usize,
+    pub gpu_queued: usize,
+    pub gpu_slots: usize,
+}
+
+pub fn run(cli: Cli) -> Result<()> {
+    let config_path = cli.config.unwrap_or_else(default_config_path);
+    let cfg = Config::load(&config_path)?;
+    let paths = StatePaths::from_env();
+    let backend = PueueCliBackend::new(cfg.backend_timeout_seconds);
+    let sys = LinuxSystem;
+
+    match cli.command {
+        Commands::Config { action } => match action {
+            ConfigAction::Path => {
+                println!("{}", config_path.display());
+                Ok(())
+            }
+            ConfigAction::Init { force } => {
+                if config_path.exists() && !force {
+                    return Err(Error::Usage(format!(
+                        "{} already exists (pass --force to overwrite)",
+                        config_path.display()
+                    )));
+                }
+                if let Some(parent) = config_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&config_path, Config::render_default_toml()).map_err(|source| {
+                    Error::WriteFile {
+                        path: config_path.clone(),
+                        source,
+                    }
+                })?;
+                println!("wrote {}", config_path.display());
+                Ok(())
+            }
+        },
+        Commands::Service { action } => match action {
+            ServiceAction::Render { binary } => {
+                let bin = binary.unwrap_or_else(|| "%h/.local/bin/jobshift".to_string());
+                for unit in render_systemd_units(&cfg, &bin) {
+                    println!("### ~/.config/{}", unit.relative_path);
+                    print!("{}", unit.content);
+                    println!();
+                }
+                println!("### ~/.config/pueue/pueue.yml (daemon section)");
+                print!("{}", render_pueue_shell_snippet(&bin));
+                Ok(())
+            }
+        },
+        Commands::Signal { state } => {
+            let label = match state {
+                SignalArg::Idle => "idle",
+                SignalArg::Active => "active",
+            };
+            record_input_signal(&paths, label, now_secs())?;
+            Ok(())
+        }
+        Commands::Mode { mode, duration } => {
+            match mode {
+                OverrideModeArg::Auto => clear_mode_override(&paths)?,
+                OverrideModeArg::Low | OverrideModeArg::Full => {
+                    let dur_str = duration.as_deref().unwrap_or(&cfg.override_default);
+                    let secs = parse_duration_secs(dur_str)?;
+                    let mode_str = match mode {
+                        OverrideModeArg::Low => "low",
+                        OverrideModeArg::Full => "full",
+                        OverrideModeArg::Auto => unreachable!(),
+                    };
+                    set_mode_override(&paths, mode_str, now_secs() + secs)?;
+                }
+            }
+            let status = build_status(&cfg, &paths, &backend, now_secs());
+            let mut stdout = std::io::stdout().lock();
+            format_status(&status, &mut stdout)?;
+            Ok(())
+        }
+        Commands::Status { json } => {
+            let status = build_status(&cfg, &paths, &backend, now_secs());
+            let mut stdout = std::io::stdout().lock();
+            if json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&status)?)?;
+            } else {
+                format_status(&status, &mut stdout)?;
+            }
+            Ok(())
+        }
+        Commands::Priority { level, ids } => backend.set_priority(level, &ids),
+        Commands::Submit(args) => handle_submit(&cfg, &backend, args),
+        Commands::Exec(args) => handle_exec(&cfg, &paths, &sys, args),
+        Commands::MayStart { container } => {
+            let detector = LinuxGameDetector::new(&cfg.game)?;
+            if game::may_start_container(&paths, &sys, &detector, &container)? {
+                println!("{container} running");
+                Ok(())
+            } else {
+                std::process::exit(1);
+            }
+        }
+        Commands::Recover { dry_run } => {
+            let detector = LinuxGameDetector::new(&cfg.game)?;
+            let res = recover_after_boot(&paths, &backend, &sys, &detector, dry_run)?;
+            println!(
+                "requeued={:?} skipped_game_tasks={:?} resumed_groups={:?} skipped_game_groups={:?}",
+                res.requeued_tasks,
+                res.skipped_game_tasks,
+                res.resumed_groups,
+                res.skipped_game_groups
+            );
+            Ok(())
+        }
+        Commands::Release => {
+            let now = now_secs();
+            let idle = LinuxIdleProvider::new(cfg.idle.provider.clone(), paths.clone(), now);
+            let detector = LinuxGameDetector::new(&cfg.game)?;
+            let mut gov = Governor::new(cfg, paths, backend, sys, idle, detector, now);
+            gov.release();
+            Ok(())
+        }
+        Commands::Daemon => {
+            let now = now_secs();
+            let interval = cfg.interval_seconds.max(1);
+            let idle = LinuxIdleProvider::new(cfg.idle.provider.clone(), paths.clone(), now);
+            let detector = LinuxGameDetector::new(&cfg.game)?;
+            let mut gov = Governor::new(cfg, paths, backend, sys, idle, detector, now);
+            eprintln!("jobshiftd: started (interval {}s)", interval);
+            loop {
+                gov.tick(now_secs());
+                std::thread::sleep(Duration::from_secs(interval));
+            }
+        }
+    }
+}
+
+pub fn plan_submission(cfg: &Config, args: &SubmitArgs) -> Result<AddTaskRequest> {
+    let prio_group = cfg.groups.primary_priority_group();
+    let class = match (args.priority, args.class) {
+        (true, Some(JobClass::Background)) => {
+            return Err(Error::Usage(
+                "cannot combine --priority with --class background".into(),
+            ));
+        }
+        (true, _) => JobClass::Priority,
+        (false, Some(c)) => c,
+        (false, None) if cfg.groups.is_priority_group(&args.group) => JobClass::Priority,
+        (false, None) => JobClass::Background,
+    };
+
+    let mut group = args.group.clone();
+    let mut order = args.order;
+
+    match class {
+        JobClass::Background => {
+            if cfg.groups.is_priority_group(&group) {
+                return Err(Error::Usage(format!(
+                    "group '{group}' is reserved for --priority / --class priority"
+                )));
+            }
+            if group == cfg.groups.gpu && order.unwrap_or(0) >= cfg.groups.priority_level {
+                return Err(Error::Usage(format!(
+                    "gpu priority {} and above is reserved for --priority",
+                    cfg.groups.priority_level
+                )));
+            }
+        }
+        JobClass::Priority => {
+            if group == cfg.groups.gpu {
+                if order.unwrap_or(0) < cfg.groups.priority_level {
+                    order = Some(cfg.groups.priority_level);
+                }
+            } else {
+                group = prio_group.to_string();
+            }
+        }
+    }
+
+    let mut cmd_parts: Vec<String> = Vec::new();
+    let needs_exec_wrapper =
+        class == JobClass::Priority || args.vram.is_some() || args.container.is_some();
+    if needs_exec_wrapper {
+        cmd_parts.push("jobshift".to_string());
+        cmd_parts.push("exec".to_string());
+        if class == JobClass::Priority {
+            cmd_parts.push("--priority".to_string());
+        }
+        if let Some(ref vram) = args.vram {
+            parse_size_bytes(vram)?;
+            cmd_parts.push("--vram".to_string());
+            cmd_parts.push(vram.clone());
+        }
+        if let Some(ref container) = args.container {
+            cmd_parts.push("--container".to_string());
+            cmd_parts.push(container.clone());
+        }
+        cmd_parts.push("--".to_string());
+    }
+    cmd_parts.extend(args.command.iter().cloned());
+
+    Ok(AddTaskRequest {
+        group,
+        label: args.label.clone(),
+        priority: order,
+        after: args.after.clone(),
+        command: shell_join(&cmd_parts),
+    })
+}
+
+fn handle_submit<B: QueueBackend>(cfg: &Config, backend: &B, args: SubmitArgs) -> Result<()> {
+    let req = plan_submission(cfg, &args)?;
+    let snap = backend.snapshot()?;
+    if let Some(existing) = snap.tasks.iter().find(|t| {
+        t.label == req.label
+            && matches!(
+                t.state,
+                TaskState::Queued
+                    | TaskState::Running
+                    | TaskState::Paused
+                    | TaskState::Stashed
+                    | TaskState::Locked
+            )
+    }) {
+        println!("{}", existing.id);
+        eprintln!("already queued as task {}: {}", existing.id, req.label);
+        return Ok(());
+    }
+    let id = backend.add_task(&req)?;
+    println!("{id}");
+    Ok(())
+}
+
+fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecArgs) -> Result<()> {
+    if args.dispatch {
+        let cmd_str = args
+            .command
+            .first()
+            .ok_or_else(|| Error::Usage("exec --dispatch requires one command string".into()))?;
+        // Spawn priority tasks directly into prio.slice from outside batch.slice (2026-12-06 fix).
+        let is_priority =
+            cmd_str.starts_with("jobshift exec --priority") || cmd_str.starts_with("prio-run ");
+        let slice = args.slice.as_deref().unwrap_or(if is_priority {
+            &cfg.slices.priority
+        } else {
+            &cfg.slices.batch
+        });
+        return LinuxSystem::exec_in_slice(slice, "sh", &["-c".to_string(), cmd_str.clone()]);
+    }
+
+    let target_slice = args.slice.as_deref().unwrap_or(if args.priority {
+        &cfg.slices.priority
+    } else {
+        &cfg.slices.batch
+    });
+
+    if !LinuxSystem::in_slice(target_slice) && args.vram.is_none() && args.container.is_none() {
+        let (prog, rest) = args
+            .command
+            .split_first()
+            .ok_or_else(|| Error::Usage("exec requires a command".into()))?;
+        return LinuxSystem::exec_in_slice(target_slice, prog, rest);
+    }
+
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
+    env_overrides.push(("DOCKER_HOST".to_string(), gpu::default_docker_host()));
+
+    if let Some(ref vram_str) = args.vram {
+        let need = parse_size_bytes(vram_str)?;
+        let reserve = gpu::desktop_reserve_bytes(&cfg.gpu)?;
+        let provider = LinuxGpuProvider::new(cfg.gpu.clone());
+        let info = provider.vram().ok_or_else(|| {
+            Error::BackendUnavailable("no supported GPU detected for --vram gate".into())
+        })?;
+        let existing = std::env::var("PYTORCH_ALLOC_CONF").ok();
+        let alloc_conf = gpu::pytorch_alloc_conf(need, info.total_bytes, existing.as_deref())?;
+        env_overrides.push(("PYTORCH_ALLOC_CONF".to_string(), alloc_conf));
+
+        let container_already_up = args
+            .container
+            .as_deref()
+            .and_then(gpu::container_state)
+            .as_deref()
+            == Some("running");
+        if !container_already_up {
+            loop {
+                let current = provider.vram().unwrap_or_else(|| info.clone());
+                if current.free_bytes() >= need.saturating_add(reserve) {
+                    break;
+                }
+                eprintln!(
+                    "jobshift: waiting for VRAM ({:.1} GiB free, need {vram_str} + {} desktop reserve)",
+                    current.free_bytes() as f64 / (1024_f64 * 1024.0 * 1024.0),
+                    cfg.gpu.desktop_reserve
+                );
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+    }
+
+    if let Some(ref container) = args.container {
+        let detector = LinuxGameDetector::new(&cfg.game)?;
+        while !game::may_start_container(paths, sys, &detector, container)? {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        let (prog, rest) = args
+            .command
+            .split_first()
+            .ok_or_else(|| Error::Usage("exec requires a command".into()))?;
+        let status = Command::new(prog)
+            .args(rest)
+            .envs(env_overrides.iter().map(|(k, v)| (k, v)))
+            .status();
+        let _ = gpu::docker_cmd(&["stop", container]);
+        let code = status?.code().unwrap_or(1);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    let (prog, rest) = args
+        .command
+        .split_first()
+        .ok_or_else(|| Error::Usage("exec requires a command".into()))?;
+    if !LinuxSystem::in_slice(target_slice) {
+        let mut wrapped = vec!["env".to_string()];
+        for (k, v) in env_overrides {
+            wrapped.push(format!("{k}={v}"));
+        }
+        wrapped.push(prog.clone());
+        wrapped.extend(rest.iter().cloned());
+        let (p, r) = wrapped.split_first().expect("non-empty wrapped command");
+        return LinuxSystem::exec_in_slice(target_slice, p, r);
+    }
+
+    use std::os::unix::process::CommandExt;
+    let err = Command::new(prog).args(rest).envs(env_overrides).exec();
+    Err(Error::Io(err))
+}
+
+pub fn build_status<B: QueueBackend>(
+    cfg: &Config,
+    paths: &StatePaths,
+    backend: &B,
+    now: u64,
+) -> CombinedStatus {
+    let governor: Option<StatusReport> = std::fs::read_to_string(paths.status())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let governor_stale_seconds = governor
+        .as_ref()
+        .map(|g| now.saturating_sub(g.updated))
+        .filter(|&age| age > 60);
+    let override_active = active_override(paths, now);
+
+    let snap = backend.snapshot().ok();
+    let lanes = snap.as_ref().map(|s| summarize_lanes(cfg, s));
+    let mut hints = Vec::new();
+    if let Some(ref l) = lanes {
+        let prio_free = l.priority_slots.saturating_sub(l.priority_active);
+        if l.background_queued > 0 && prio_free > 0 {
+            hints.push(format!(
+                "priority lane has {prio_free}/{} slots free — use `jobshift submit --priority ...` for interactive work (<=1h) instead of waiting behind {} queued background jobs",
+                l.priority_slots, l.background_queued
+            ));
+        }
+        if l.background_paused > 0 {
+            hints.push(format!(
+                "{} background tasks are Paused by the governor and resume automatically; do not manually start them",
+                l.background_paused
+            ));
+        }
+    }
+    if let Some(age) = governor_stale_seconds {
+        hints.push(format!(
+            "jobshiftd status is {} min old — check `systemctl --user status jobshiftd`",
+            age / 60
+        ));
+    }
+
+    CombinedStatus {
+        governor,
+        governor_stale_seconds,
+        override_active,
+        lanes,
+        hints,
+    }
+}
+
+fn summarize_lanes(cfg: &Config, snap: &QueueSnapshot) -> LaneSummary {
+    let bg_name = &cfg.groups.background;
+    let prio_name = cfg.groups.primary_priority_group();
+    let gpu_name = &cfg.groups.gpu;
+
+    let bg_slots = snap
+        .groups
+        .get(bg_name)
+        .filter(|g| g.status == GroupStatus::Running)
+        .map(|g| g.parallel_tasks)
+        .unwrap_or(0);
+    let prio_slots = snap
+        .groups
+        .get(prio_name)
+        .map(|g| g.parallel_tasks)
+        .unwrap_or(cfg.groups.priority_slots);
+    let gpu_slots = snap
+        .groups
+        .get(gpu_name)
+        .map(|g| g.parallel_tasks)
+        .unwrap_or(cfg.groups.gpu_slots);
+
+    let background_running = snap
+        .tasks
+        .iter()
+        .filter(|t| t.group == *bg_name && t.state == TaskState::Running)
+        .count();
+    let background_paused = snap
+        .tasks
+        .iter()
+        .filter(|t| t.group == *bg_name && t.state == TaskState::Paused)
+        .count();
+    let background_queued = snap
+        .tasks
+        .iter()
+        .filter(|t| t.group == *bg_name && t.state == TaskState::Queued)
+        .count();
+    let priority_active = snap
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.group == prio_name
+                && matches!(
+                    t.state,
+                    TaskState::Running | TaskState::Queued | TaskState::Paused
+                )
+        })
+        .count();
+    let gpu_active = snap
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.group == *gpu_name && matches!(t.state, TaskState::Running | TaskState::Paused)
+        })
+        .count();
+    let gpu_queued = snap
+        .tasks
+        .iter()
+        .filter(|t| t.group == *gpu_name && t.state == TaskState::Queued)
+        .count();
+
+    LaneSummary {
+        background_group: bg_name.clone(),
+        background_running,
+        background_paused,
+        background_queued,
+        background_slots: bg_slots,
+        priority_group: prio_name.to_string(),
+        priority_active,
+        priority_slots: prio_slots,
+        gpu_group: gpu_name.clone(),
+        gpu_active,
+        gpu_queued,
+        gpu_slots,
+    }
+}
+
+pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
+    match (&status.governor, status.governor_stale_seconds) {
+        (Some(g), None) => {
+            writeln!(w, "mode: {} ({})", g.mode, g.reason)?;
+            if let Some(slots) = g.slots {
+                writeln!(
+                    w,
+                    "background: {} running of {} slots, {} paused, {} queued",
+                    g.running.unwrap_or(0),
+                    slots,
+                    g.paused.len(),
+                    g.queued.unwrap_or(0)
+                )?;
+                writeln!(
+                    w,
+                    "memory: batch {:.1} GB (ceiling {}), {:.1} GB available, batch stalled {:.1}%, machine stalled {:.1}%",
+                    g.batch_gb,
+                    g.memory_high.as_deref().unwrap_or("-"),
+                    g.available_gb,
+                    g.batch_stalled,
+                    g.machine_stalled.unwrap_or(0.0)
+                )?;
+                if !g.evicted.is_empty() {
+                    writeln!(
+                        w,
+                        "evicted (stashed until memory recovers): {:?}",
+                        g.evicted
+                    )?;
+                }
+            }
+        }
+        (Some(g), Some(age)) => {
+            writeln!(
+                w,
+                "daemon: stale ({} min old); last mode {} ({})",
+                age / 60,
+                g.mode,
+                g.reason
+            )?;
+        }
+        (None, _) => {
+            writeln!(w, "daemon: not running (no status file yet)")?;
+        }
+    }
+
+    if let Some(ref l) = status.lanes {
+        writeln!(
+            w,
+            "lanes: {} {}/{} ({} queued) | {} {}/{} | {} {}/{} ({} queued)",
+            l.background_group,
+            l.background_running,
+            l.background_slots,
+            l.background_queued,
+            l.priority_group,
+            l.priority_active,
+            l.priority_slots,
+            l.gpu_group,
+            l.gpu_active,
+            l.gpu_slots,
+            l.gpu_queued
+        )?;
+    }
+
+    match &status.override_active {
+        Some(ov) => writeln!(w, "override: {} (until epoch {})", ov.mode, ov.until)?,
+        None => writeln!(w, "override: none (auto)")?,
+    }
+
+    for hint in &status.hints {
+        writeln!(w, "hint: {hint}")?;
+    }
+    Ok(())
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_priority_cpu_to_prio_group_and_wraps_command() -> Result<()> {
+        let cfg = Config::default();
+        let args = SubmitArgs {
+            priority: true,
+            class: None,
+            order: None,
+            after: vec![],
+            vram: None,
+            container: None,
+            group: "cpu".into(),
+            label: "run-tests".into(),
+            command: vec!["cargo".into(), "test".into()],
+        };
+        let req = plan_submission(&cfg, &args)?;
+        assert_eq!(req.group, "prio");
+        assert_eq!(req.command, "jobshift exec --priority -- cargo test");
+        Ok(())
+    }
+
+    #[test]
+    fn routes_priority_gpu_with_floor_priority_and_vram_flag() -> Result<()> {
+        let cfg = Config::default();
+        let args = SubmitArgs {
+            priority: true,
+            class: None,
+            order: None,
+            after: vec![42],
+            vram: Some("6G".into()),
+            container: Some("tts-bakeoff".into()),
+            group: "gpu".into(),
+            label: "ocr-now".into(),
+            command: vec!["kraken".into(), "ocr".into()],
+        };
+        let req = plan_submission(&cfg, &args)?;
+        assert_eq!(req.group, "gpu");
+        assert_eq!(req.priority, Some(10));
+        assert_eq!(req.after, vec![42]);
+        assert_eq!(
+            req.command,
+            "jobshift exec --priority --vram 6G --container tts-bakeoff -- kraken ocr"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_background_submission_into_prio_group() {
+        let cfg = Config::default();
+        let args = SubmitArgs {
+            priority: false,
+            class: Some(JobClass::Background),
+            order: None,
+            after: vec![],
+            vram: None,
+            container: None,
+            group: "prio".into(),
+            label: "bad".into(),
+            command: vec!["echo".into()],
+        };
+        assert!(plan_submission(&cfg, &args).is_err());
+    }
+}
