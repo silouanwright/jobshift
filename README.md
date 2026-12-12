@@ -1,4 +1,10 @@
-# JobShift
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img alt="JobShift" src="assets/logo-dark.svg" height="56" />
+  </picture>
+</p>
 
 Desktop-aware Linux job orchestration over `pueue` and `systemd` user slices.
 

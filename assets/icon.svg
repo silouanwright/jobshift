@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="JobShift">
+  <rect width="512" height="512" rx="112" fill="#101115"/>
+  <g transform="translate(76.80 158.00) scale(0.7000)">
+    <rect x="73" y="0" width="366" height="76" rx="38" fill="#f0f3f8"/>
+    <path d="M 469 5 L 502 38 L 469 71" fill="none" stroke="#d09f4b" stroke-width="15" stroke-linecap="butt" stroke-linejoin="miter"/>
+    <rect x="0" y="102" width="366" height="76" rx="38" fill="#42495b"/>
+    <rect x="0" y="204" width="366" height="76" rx="38" fill="#42495b"/>
+  </g>
+</svg>
