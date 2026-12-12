@@ -132,6 +132,9 @@ pub enum Commands {
     /// Manage JobShift configuration
     Config(ConfigArgs),
 
+    /// Run a local stdio MCP server for AI agents (Claude Code, Codex, Antigravity)
+    Mcp(McpArgs),
+
     /// Print the machine-readable KDL CLI specification (usage.kdl)
     #[usage(effect = "read")]
     Spec,
@@ -489,6 +492,21 @@ pub struct ConfigInitArgs {
     pub force: bool,
 }
 
+/// Run a local stdio MCP server for AI agents
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+pub struct McpArgs {
+    #[usage(subcommand)]
+    pub action: Option<McpAction>,
+}
+
+#[derive(Debug, Subcommands)]
+pub enum McpAction {
+    /// Serve JobShift tools over stdio JSON-RPC 2.0 MCP
+    #[usage(effect = "write")]
+    Serve,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CombinedStatus {
     pub governor: Option<StatusReport>,
@@ -554,6 +572,16 @@ pub fn run(cli: Cli) -> Result<()> {
             print!("{}", Cli::to_kdl());
             Ok(())
         }
+        Commands::Mcp(McpArgs { action }) => match action {
+            Some(McpAction::Serve) => {
+                let stdin = std::io::stdin().lock();
+                let stdout = std::io::stdout().lock();
+                crate::mcp::serve_stdio(&cfg, &paths, &backend, stdin, stdout)
+            }
+            None => Err(Error::Usage(
+                "missing mcp subcommand (try `jobshift mcp serve`)".into(),
+            )),
+        },
         Commands::Config(ConfigArgs { action }) => match action {
             Some(ConfigAction::Path) => {
                 println!("{}", config_path.display());

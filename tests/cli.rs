@@ -206,3 +206,28 @@ fn doctor_json_emits_structured_checks() -> Result<(), Box<dyn std::error::Error
     assert!(parsed.get("checks").and_then(|v| v.as_array()).is_some());
     Ok(())
 }
+
+#[test]
+fn mcp_serve_responds_to_initialize_and_tools_list() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "backend_timeout_seconds = 1\n")?;
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+    );
+    let output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args(["--config", cfg_path.to_str().unwrap(), "mcp", "serve"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output)?;
+    assert!(stdout.contains("\"name\":\"jobshift\"") || stdout.contains("\"name\": \"jobshift\""));
+    assert!(stdout.contains("jobshift_submit"));
+    assert!(stdout.contains("jobshift_status"));
+    Ok(())
+}

@@ -81,8 +81,11 @@ flowchart LR
 ### Two-Tier Memory Defense (Pause, Then Evict)
 Excess background tasks are paused with `SIGSTOP` (newest first) and resumed (oldest first) so no work is lost. Because `SIGSTOP` does not release RAM, `jobshiftd` also watches `MemAvailable` and kernel PSI (`/proc/pressure/memory` `full avg10`). When memory runs short (`< 2 GB` free, `< 6 GB` during a priority job, or `> 25%` machine memory stall), it lowers group limits **before** killing tasks (paused first, then newest running every `20s` down to a floor of 1), restarts them in place as `Stashed`, and re-enqueues them oldest-first once memory recovers.
 
-### GPU VRAM Gating & Preemption (AMD ROCm + NVIDIA)
-GPU jobs serialize in a single-slot `gpu` group. Passing `--vram 6G` checks live free VRAM (via AMD DRM `sysfs` auto-detecting the largest discrete card, or NVIDIA `nvidia-smi`) against `need + desktop_reserve` (`1536M` default) and sets `PYTORCH_ALLOC_CONF=per_process_memory_fraction:...,expandable_segments:True` so an oversized job raises a clean OOM error instead of hanging the GPU driver. Passing `--container NAME` coordinates rootless/standard Docker container start/stop through a `flock` guard so jobs never start a container mid-game.
+### GPU VRAM Gating, Multi-GPU & Kernel `dmem` (AMD ROCm + NVIDIA)
+GPU jobs serialize in a single-slot `gpu` group. Passing `--vram 6G` checks live free VRAM (via AMD DRM `sysfs` auto-detecting the largest discrete card, or NVIDIA `nvidia-smi`) against `need + desktop_reserve` (`1536M` default) and sets `PYTORCH_ALLOC_CONF=per_process_memory_fraction:...,expandable_segments:True` so an oversized job raises a clean OOM error instead of hanging the GPU driver. On Linux 6.14+ kernels with the `dmem` cgroup delegated, JobShift also writes `dmem.max` for the active scope to hard-cap non-PyTorch GPU tools (`llama.cpp`, `ffmpeg`, Blender). Pass `--gpu auto|0|1` on multi-GPU boxes to target the card with the most free VRAM (`ROCR_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES`), and `--container NAME` to coordinate Docker container start/stop through a `flock` guard.
+
+### Thermal & Battery Guardrails
+JobShift reads `/sys/class/hwmon` (CPU and GPU temperatures) and `/sys/class/power_supply` (AC vs. battery). Background slots throttle down automatically if CPU/GPU temperatures exceed `thermal.throttle_above_c` (`88°C` default, with hysteresis below `80°C`) or when a laptop switches to battery power (`battery_slots = 1`).
 
 ### Automatic Multi-Game Preemption
 Built-in presets detect real games without triggering on launchers:
@@ -96,7 +99,9 @@ An `ignore_games` list (defaulting to `Battle.net`, `EpicGamesLauncher.exe`, `EA
 
 ### Built for Humans and AI Agents
 - **Authoritative CLI help:** `jobshift submit --help` embeds the background-vs-`--priority` lane decision table directly in the binary so agent instructions stay thin and never drift.
-- **Contextual live hints:** `jobshift status` (and `jobshift status --json`) reports current mode, memory/PSI pressure, lane utilization, and live hints when priority slots are free while background jobs are queued.
+- **Complete daily CLI:** `list`, `log [-f]`, `cancel`, `retry`, `watch`, `doctor`, and `completions` cover the entire workflow without dropping down to raw `pueue` commands.
+- **Contextual live hints:** `jobshift status` (and `jobshift status --json`) reports current mode, memory/PSI pressure, temperature/power state, lane utilization, and live hints when priority slots are free.
+- **Built-in MCP server:** `jobshift mcp serve` exposes `jobshift_status`, `jobshift_list`, `jobshift_submit`, `jobshift_log`, `jobshift_cancel`, `jobshift_retry`, and `jobshift_mode` over stdio JSON-RPC 2.0 for Claude Code, Codex, and Antigravity.
 - **Native KDL CLI specification:** Powered by [`usage-rs`](https://usage.jdx.dev/), `jobshift spec` prints the full `.usage.kdl` spec with `effect=read|write|destructive` annotations for every command.
 
 ### Hard-Won Operational Safeguards
@@ -165,22 +170,30 @@ jobshift submit cpu ocr-vol01 -- env OMP_NUM_THREADS=3 ./ocr.sh vol01
 # Interactive priority work (~<= 1 hour: builds, test suites, single-book runs)
 jobshift submit --priority cpu run-tests -- cargo test
 
-# GPU work with VRAM reservation, PyTorch cap, and managed Docker container
-jobshift submit gpu tts-book --vram 11G --container tts-bakeoff -- ./record.sh
+# GPU work with VRAM reservation, multi-GPU selection, and managed Docker container
+jobshift submit gpu tts-book --vram 11G --gpu auto --container tts-bakeoff -- ./record.sh
 
-# Inspect live mode, memory/PSI pressure, lane usage, and contextual hints
+# Inspect live mode, active tasks, logs, or stream a live dashboard in your terminal
 jobshift status
-jobshift status --json
+jobshift list
+jobshift log 42 --follow
+jobshift watch
+
+# Retry, cancel, or reorder tasks
+jobshift retry 42
+jobshift cancel 43
+jobshift priority 5 44 45
+
+# Diagnostics, shell completions, KDL spec, and local MCP server
+jobshift doctor
+jobshift completions zsh
+jobshift spec
+jobshift mcp serve
 
 # Temporarily override mode (defaults to 4h; games and priority jobs still win over `full`)
 jobshift mode low 2h
 jobshift mode full 4h
 jobshift mode auto
-
-# Reorder waiting tasks, inspect game holds, or print the KDL CLI spec
-jobshift priority 5 42 43
-jobshift game-status --json
-jobshift spec
 ```
 
 Example `jobshift status` output on an active workstation:
@@ -240,19 +253,19 @@ You can also inspect the exact JSON payload on demand with `jobshift status --fo
 Everything lives in `~/.config/jobshift/config.toml` (see [`examples/config.toml`](examples/config.toml) for the complete annotated file):
 
 - **`[idle]`**: `provider = "auto"` (tries `hypridle`/`swayidle` via `jobshift signal idle|active`, Hyprland compositor polling, freedesktop/GNOME/KDE D-Bus idle time, or `headless`).
-- **`[gpu]`**: `provider = "auto"` (`amd`, `nvidia`, or `none`), `desktop_reserve = "1536M"`, optional `sysfs_device`.
+- **`[gpu]`**: `provider = "auto"` (`amd`, `nvidia`, or `none`), `desktop_reserve = "1536M"`, `use_dmem_cgroup = true`, optional `sysfs_device`.
+- **`[thermal]` & `[power]`**: `throttle_above_c = 88.0`, `resume_below_c = 80.0`, `throttle_on_battery = true`, `battery_slots = 1`.
 - **`[game]`**: `presets = ["gamemode", "steam", "gamescope", "umu"]`, custom `games = [...]`, launcher `ignore_games = [...]`, `stop_containers`, `stop_services`, and per-group `requeue` or `stop` actions.
 - **`[slots]`, `[memory_high]`, `[memory]`, `[evict]`**: tune slot limits, `batch.slice` ceilings, and PSI/RAM eviction thresholds for your RAM and core count.
-- **`[status_hook]`**: optional periodic JSON export path or shell command for integrating with dashboards like Homepage.
+- **`[status_hook]`**: periodic JSON export (`format = "standard" | "homepage"`) or shell command for dashboards.
 
-Legacy wrapper shims (`pueue-submit`, `batch-mode`, `gpu-run`, `pueue-priority`, `prio-run`, `batch-run`, `game-guard`) are included in [`shims/`](shims/) for drop-in migration of existing scripts.
+Legacy wrapper shims (`pueue-submit`, `batch-mode`, `gpu-run`, `pueue-priority`, `prio-run`, `batch-run`, `game-guard`) are included in [`shims/`](shims/) for drop-in migration of existing scripts. An Arch Linux AUR packaging template lives in [`packaging/PKGBUILD`](packaging/PKGBUILD).
 
 ---
 
-## Roadmap
+## Research & Architecture
 
-- **v0.2:** Built-in local MCP server (`jobshift mcp serve`), optional Linux 6.14+ kernel `dmem` cgroup hard VRAM ceilings (`dmem.max`), and Cargo / AUR packaging.
-- **Research & architecture notes:** [`docs/ai-research/20261212-prior-art/findings.md`](docs/ai-research/20261212-prior-art/findings.md)
+- **Prior-art audit & invariants:** [`docs/ai-research/20261212-prior-art/findings.md`](docs/ai-research/20261212-prior-art/findings.md)
 
 ## License
 
