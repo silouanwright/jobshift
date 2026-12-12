@@ -23,6 +23,8 @@ pub struct Config {
     pub idle: IdleConfig,
     pub gpu: GpuConfig,
     pub game: GameConfig,
+    pub thermal: ThermalConfig,
+    pub power: PowerConfig,
     pub status_hook: StatusHookConfig,
 }
 
@@ -45,6 +47,8 @@ impl Default for Config {
             idle: IdleConfig::default(),
             gpu: GpuConfig::default(),
             game: GameConfig::default(),
+            thermal: ThermalConfig::default(),
+            power: PowerConfig::default(),
             status_hook: StatusHookConfig::default(),
         }
     }
@@ -243,6 +247,7 @@ pub struct GpuConfig {
     pub provider: GpuProviderKind,
     pub desktop_reserve: String,
     pub sysfs_device: Option<PathBuf>,
+    pub use_dmem_cgroup: bool,
 }
 
 impl Default for GpuConfig {
@@ -251,6 +256,41 @@ impl Default for GpuConfig {
             provider: GpuProviderKind::Auto,
             desktop_reserve: "1536M".to_string(),
             sysfs_device: None,
+            use_dmem_cgroup: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ThermalConfig {
+    pub enabled: bool,
+    pub throttle_above_c: f64,
+    pub resume_below_c: f64,
+}
+
+impl Default for ThermalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            throttle_above_c: 88.0,
+            resume_below_c: 80.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PowerConfig {
+    pub throttle_on_battery: bool,
+    pub battery_slots: usize,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            throttle_on_battery: true,
+            battery_slots: 1,
         }
     }
 }

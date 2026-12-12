@@ -287,6 +287,10 @@ pub struct SubmitArgs {
     #[usage(long)]
     pub vram: Option<String>,
 
+    /// Target GPU index or `auto` (picks card with most free VRAM; sets ROCR/HIP/CUDA_VISIBLE_DEVICES)
+    #[usage(long)]
+    pub gpu: Option<String>,
+
     /// Start this Docker container via game-safe lock before the job and stop it on exit
     #[usage(long)]
     pub container: Option<String>,
@@ -368,6 +372,10 @@ pub struct ExecArgs {
     /// Wait for free VRAM + desktop reserve and set PYTORCH_ALLOC_CONF
     #[usage(long)]
     pub vram: Option<String>,
+
+    /// Target GPU index or `auto` (picks card with most free VRAM)
+    #[usage(long)]
+    pub gpu: Option<String>,
 
     /// Coordinate Docker container lifecycle through game-guard lock
     #[usage(long)]
@@ -859,8 +867,10 @@ pub fn plan_submission(cfg: &Config, args: &SubmitArgs) -> Result<AddTaskRequest
     }
 
     let mut cmd_parts: Vec<String> = Vec::new();
-    let needs_exec_wrapper =
-        class == JobClass::Priority || args.vram.is_some() || args.container.is_some();
+    let needs_exec_wrapper = class == JobClass::Priority
+        || args.vram.is_some()
+        || args.gpu.is_some()
+        || args.container.is_some();
     if needs_exec_wrapper {
         cmd_parts.push("jobshift".to_string());
         cmd_parts.push("exec".to_string());
@@ -871,6 +881,10 @@ pub fn plan_submission(cfg: &Config, args: &SubmitArgs) -> Result<AddTaskRequest
             parse_size_bytes(vram)?;
             cmd_parts.push("--vram".to_string());
             cmd_parts.push(vram.clone());
+        }
+        if let Some(ref gpu_sel) = args.gpu {
+            cmd_parts.push("--gpu".to_string());
+            cmd_parts.push(gpu_sel.clone());
         }
         if let Some(ref container) = args.container {
             cmd_parts.push("--container".to_string());
@@ -1065,7 +1079,11 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
         &cfg.slices.batch
     });
 
-    if !LinuxSystem::in_slice(target_slice) && args.vram.is_none() && args.container.is_none() {
+    if !LinuxSystem::in_slice(target_slice)
+        && args.vram.is_none()
+        && args.gpu.is_none()
+        && args.container.is_none()
+    {
         let (prog, rest) = args
             .command
             .split_first()
@@ -1076,35 +1094,50 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
     let mut env_overrides: Vec<(String, String)> = Vec::new();
     env_overrides.push(("DOCKER_HOST".to_string(), gpu::default_docker_host()));
 
-    if let Some(ref vram_str) = args.vram {
-        let need = parse_size_bytes(vram_str)?;
-        let reserve = gpu::desktop_reserve_bytes(&cfg.gpu)?;
+    if args.vram.is_some() || args.gpu.is_some() {
         let provider = LinuxGpuProvider::new(cfg.gpu.clone());
-        let info = provider.vram().ok_or_else(|| {
-            Error::BackendUnavailable("no supported GPU detected for --vram gate".into())
+        let info = provider.select_gpu(args.gpu.as_deref()).ok_or_else(|| {
+            Error::BackendUnavailable("no matching AMD or NVIDIA GPU detected".into())
         })?;
-        let existing = std::env::var("PYTORCH_ALLOC_CONF").ok();
-        let alloc_conf = gpu::pytorch_alloc_conf(need, info.total_bytes, existing.as_deref())?;
-        env_overrides.push(("PYTORCH_ALLOC_CONF".to_string(), alloc_conf));
+        if args.gpu.is_some() {
+            env_overrides.extend(info.visibility_env());
+        }
 
-        let container_already_up = args
-            .container
-            .as_deref()
-            .and_then(gpu::container_state)
-            .as_deref()
-            == Some("running");
-        if !container_already_up {
-            loop {
-                let current = provider.vram().unwrap_or_else(|| info.clone());
-                if current.free_bytes() >= need.saturating_add(reserve) {
-                    break;
+        if let Some(ref vram_str) = args.vram {
+            let need = parse_size_bytes(vram_str)?;
+            let reserve = gpu::desktop_reserve_bytes(&cfg.gpu)?;
+            let existing = std::env::var("PYTORCH_ALLOC_CONF").ok();
+            let alloc_conf = gpu::pytorch_alloc_conf(need, info.total_bytes, existing.as_deref())?;
+            env_overrides.push(("PYTORCH_ALLOC_CONF".to_string(), alloc_conf));
+
+            if cfg.gpu.use_dmem_cgroup
+                && let Some(ref region) = info.dmem_region
+            {
+                let _ = crate::system::apply_current_scope_dmem_max(region, need);
+            }
+
+            let container_already_up = args
+                .container
+                .as_deref()
+                .and_then(gpu::container_state)
+                .as_deref()
+                == Some("running");
+            if !container_already_up {
+                loop {
+                    let current = provider
+                        .select_gpu(Some(&info.index.to_string()))
+                        .unwrap_or_else(|| info.clone());
+                    if current.free_bytes() >= need.saturating_add(reserve) {
+                        break;
+                    }
+                    eprintln!(
+                        "jobshift: waiting for GPU {} VRAM ({:.1} GiB free, need {vram_str} + {} desktop reserve)",
+                        info.index,
+                        current.free_bytes() as f64 / (1024_f64 * 1024.0 * 1024.0),
+                        cfg.gpu.desktop_reserve
+                    );
+                    std::thread::sleep(Duration::from_secs(30));
                 }
-                eprintln!(
-                    "jobshift: waiting for VRAM ({:.1} GiB free, need {vram_str} + {} desktop reserve)",
-                    current.free_bytes() as f64 / (1024_f64 * 1024.0 * 1024.0),
-                    cfg.gpu.desktop_reserve
-                );
-                std::thread::sleep(Duration::from_secs(30));
             }
         }
     }
@@ -1305,6 +1338,18 @@ pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
                         g.evicted
                     )?;
                 }
+            }
+            if g.max_temp_c.is_some() || g.on_battery {
+                let temp = g
+                    .max_temp_c
+                    .map(|t| format!("{t:.1}°C"))
+                    .unwrap_or_else(|| "-".to_string());
+                let power = if g.on_battery {
+                    "battery (throttled)"
+                } else {
+                    "AC"
+                };
+                writeln!(w, "hardware: max temp {temp}, power {power}")?;
             }
         }
         (Some(g), Some(age)) => {
@@ -1544,6 +1589,7 @@ mod tests {
             order: None,
             after: vec![],
             vram: None,
+            gpu: None,
             container: None,
             group: "cpu".into(),
             label: "run-tests".into(),
@@ -1564,6 +1610,7 @@ mod tests {
             order: None,
             after: vec![42],
             vram: Some("6G".into()),
+            gpu: Some("auto".into()),
             container: Some("tts-bakeoff".into()),
             group: "gpu".into(),
             label: "ocr-now".into(),
@@ -1575,7 +1622,7 @@ mod tests {
         assert_eq!(req.after, vec![42]);
         assert_eq!(
             req.command,
-            "jobshift exec --priority --vram 6G --container tts-bakeoff -- kraken ocr"
+            "jobshift exec --priority --vram 6G --gpu auto --container tts-bakeoff -- kraken ocr"
         );
         Ok(())
     }
@@ -1589,6 +1636,7 @@ mod tests {
             order: None,
             after: vec![],
             vram: None,
+            gpu: None,
             container: None,
             group: "prio".into(),
             label: "bad".into(),

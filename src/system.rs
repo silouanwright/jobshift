@@ -16,6 +16,24 @@ pub struct MemoryMetrics {
     pub system_pressure_avg10: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HardwareState {
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub on_battery: bool,
+}
+
+impl HardwareState {
+    pub fn max_temp_c(&self) -> Option<f64> {
+        match (self.cpu_temp_c, self.gpu_temp_c) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootWindow {
     pub prev_last_us: i64,
@@ -24,6 +42,7 @@ pub struct BootWindow {
 
 pub trait SystemInterface {
     fn memory_metrics(&self, batch_slice: &str) -> MemoryMetrics;
+    fn hardware_state(&self) -> HardwareState;
     fn set_unit_property(&self, unit: &str, property: &str, value: &str) -> Result<()>;
     fn is_system_stopping(&self) -> bool;
     fn is_user_service_active(&self, unit: &str) -> bool;
@@ -143,6 +162,16 @@ impl SystemInterface for LinuxSystem {
             batch_current_gb: read_cgroup_memory_gb(&cgroup.join("memory.current")),
             batch_pressure_avg60: read_psi_full(&cgroup.join("memory.pressure"), "avg60"),
             system_pressure_avg10: read_psi_full(Path::new("/proc/pressure/memory"), "avg10"),
+        }
+    }
+
+    fn hardware_state(&self) -> HardwareState {
+        let (cpu_temp_c, gpu_temp_c) = read_hwmon_temps(Path::new("/sys/class/hwmon"));
+        let on_battery = read_on_battery(Path::new("/sys/class/power_supply"));
+        HardwareState {
+            cpu_temp_c,
+            gpu_temp_c,
+            on_battery,
         }
     }
 
@@ -303,6 +332,106 @@ pub fn parse_journal_boots(json_str: &str) -> Result<Option<BootWindow>> {
     }))
 }
 
+pub fn read_hwmon_temps(hwmon_root: &Path) -> (Option<f64>, Option<f64>) {
+    let Ok(entries) = fs::read_dir(hwmon_root) else {
+        return (None, None);
+    };
+    let mut cpu_max: Option<f64> = None;
+    let mut gpu_max: Option<f64> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = fs::read_to_string(path.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let is_cpu = matches!(
+            name.as_str(),
+            "k10temp" | "coretemp" | "zenpower" | "cpu_thermal" | "acpitz"
+        );
+        let is_gpu = matches!(name.as_str(), "amdgpu" | "nouveau" | "radeon" | "xe");
+        if !is_cpu && !is_gpu {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&path) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let fname = f.file_name();
+            let fname = fname.to_string_lossy();
+            if !(fname.starts_with("temp") && fname.ends_with("_input")) {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(f.path())
+                && let Ok(millic) = raw.trim().parse::<f64>()
+            {
+                let deg_c = millic / 1000.0;
+                if (0.0..=140.0).contains(&deg_c) {
+                    if is_cpu {
+                        cpu_max = Some(cpu_max.map_or(deg_c, |prev| prev.max(deg_c)));
+                    }
+                    if is_gpu {
+                        gpu_max = Some(gpu_max.map_or(deg_c, |prev| prev.max(deg_c)));
+                    }
+                }
+            }
+        }
+    }
+    (cpu_max, gpu_max)
+}
+
+pub fn read_on_battery(power_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(power_root) else {
+        return false;
+    };
+    let mut saw_battery = false;
+    let mut discharging = false;
+    let mut ac_online = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = fs::read_to_string(path.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if kind == "Mains" {
+            if fs::read_to_string(path.join("online"))
+                .unwrap_or_default()
+                .trim()
+                == "1"
+            {
+                ac_online = true;
+            }
+        } else if kind == "Battery" {
+            saw_battery = true;
+            if fs::read_to_string(path.join("status"))
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("Discharging")
+            {
+                discharging = true;
+            }
+        }
+    }
+    saw_battery && discharging && !ac_online
+}
+
+/// Opportunistically write a kernel `dmem.max` VRAM cap into the current process's cgroup v2 scope
+/// when the `dmem` controller is delegated to the user slice (Linux 6.14+).
+pub fn apply_current_scope_dmem_max(region: &str, bytes: u64) -> bool {
+    let Ok(cg) = fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let Some(rel) = cg.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return false;
+    };
+    let dmem_max = PathBuf::from("/sys/fs/cgroup")
+        .join(rel.trim_start_matches('/'))
+        .join("dmem.max");
+    if !dmem_max.exists() {
+        return false;
+    }
+    fs::write(&dmem_max, format!("{region} {bytes}\n")).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +463,33 @@ mod tests {
         let a = LinuxSystem::unique_scope_unit("jobshift");
         let b = LinuxSystem::unique_scope_unit("jobshift");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn parses_hwmon_and_battery_sysfs_trees() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let hw = dir.path().join("hwmon");
+        fs::create_dir_all(hw.join("hwmon0"))?;
+        fs::write(hw.join("hwmon0/name"), "k10temp\n")?;
+        fs::write(hw.join("hwmon0/temp1_input"), "82500\n")?;
+        fs::create_dir_all(hw.join("hwmon1"))?;
+        fs::write(hw.join("hwmon1/name"), "amdgpu\n")?;
+        fs::write(hw.join("hwmon1/temp1_input"), "64000\n")?;
+        let (cpu, gpu) = read_hwmon_temps(&hw);
+        assert_eq!(cpu, Some(82.5));
+        assert_eq!(gpu, Some(64.0));
+
+        let ps = dir.path().join("power");
+        fs::create_dir_all(ps.join("BAT0"))?;
+        fs::write(ps.join("BAT0/type"), "Battery\n")?;
+        fs::write(ps.join("BAT0/status"), "Discharging\n")?;
+        fs::create_dir_all(ps.join("AC"))?;
+        fs::write(ps.join("AC/type"), "Mains\n")?;
+        fs::write(ps.join("AC/online"), "0\n")?;
+        assert!(read_on_battery(&ps));
+
+        fs::write(ps.join("AC/online"), "1\n")?;
+        assert!(!read_on_battery(&ps));
+        Ok(())
     }
 }

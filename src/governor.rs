@@ -3,7 +3,7 @@ use crate::config::{Config, StatePaths, read_json_or_default, size_to_gb, write_
 use crate::error::Result;
 use crate::game::{self, GameDetector, GameHoldState};
 use crate::idle::IdleProvider;
-use crate::system::{MemoryMetrics, SystemInterface};
+use crate::system::{HardwareState, MemoryMetrics, SystemInterface};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -98,6 +98,10 @@ pub struct StatusReport {
     pub memory_high: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_unresponsive: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_temp_c: Option<f64>,
+    #[serde(default)]
+    pub on_battery: bool,
 }
 
 pub struct Governor<B, S, I, D> {
@@ -319,25 +323,39 @@ where
         }
     }
 
-    fn adjust(&mut self, mode: Mode, running: usize, queued: usize, mem: MemoryMetrics, now: u64) {
+    fn adjust(
+        &mut self,
+        mode: Mode,
+        running: usize,
+        queued: usize,
+        mem: MemoryMetrics,
+        hw: HardwareState,
+        now: u64,
+    ) {
         if now.saturating_sub(self.last_adjust) < self.cfg.memory.adjust_every_seconds {
             return;
         }
         let before = (self.shrink, self.idle_extra);
         let stalled = mem.batch_pressure_avg60 > self.cfg.memory.shrink_above_pressure;
+        let max_temp = hw.max_temp_c();
+        let thermal_hot = self.cfg.thermal.enabled
+            && max_temp.is_some_and(|t| t >= self.cfg.thermal.throttle_above_c);
+        let thermal_cool = !self.cfg.thermal.enabled
+            || max_temp.is_none_or(|t| t <= self.cfg.thermal.resume_below_c);
         let base_for_mode = match mode {
             Mode::Priority => self.cfg.slots.priority,
             Mode::Active => self.cfg.slots.active,
             Mode::Idle | Mode::Game => self.cfg.slots.idle,
         };
 
-        if mem.available_gb < self.cfg.memory.shrink_below_available_gb || stalled {
+        if mem.available_gb < self.cfg.memory.shrink_below_available_gb || stalled || thermal_hot {
             if self.idle_extra > 0 {
                 self.idle_extra -= 1;
             } else if base_for_mode.saturating_sub(self.shrink) > 1 {
                 self.shrink += 1;
             }
-        } else if mem.available_gb > self.cfg.memory.grow_above_available_gb
+        } else if thermal_cool
+            && mem.available_gb > self.cfg.memory.grow_above_available_gb
             && mem.batch_pressure_avg60 < self.cfg.memory.shrink_above_pressure / 4.0
         {
             if self.shrink > 0 {
@@ -359,8 +377,8 @@ where
         if (self.shrink, self.idle_extra) != before {
             self.last_adjust = now;
             eprintln!(
-                "jobshiftd: memory available {:.1} GB, batch stalled {:.0}%: shrink {}, idle_extra {}",
-                mem.available_gb, mem.batch_pressure_avg60, self.shrink, self.idle_extra
+                "jobshiftd: memory available {:.1} GB, batch stalled {:.0}%, temp {:?}: shrink {}, idle_extra {}",
+                mem.available_gb, mem.batch_pressure_avg60, max_temp, self.shrink, self.idle_extra
             );
         }
     }
@@ -686,6 +704,8 @@ where
             evicted: Vec::new(),
             memory_high: None,
             backend_unresponsive: Some(self.unanswered),
+            max_temp_c: None,
+            on_battery: false,
         };
         let _ = write_json_atomic(&self.paths.status(), &report);
         report
@@ -724,6 +744,7 @@ where
         self.set_property(&prio_slice, "CPUWeight", &weight.to_string());
 
         let mem = self.sys.memory_metrics(&self.cfg.slices.batch);
+        let hw = self.sys.hardware_state();
         let mut report = StatusReport {
             mode: mode.to_string(),
             reason,
@@ -740,11 +761,13 @@ where
             evicted: Vec::new(),
             memory_high: None,
             backend_unresponsive: None,
+            max_temp_c: hw.max_temp_c().map(round1),
+            on_battery: hw.on_battery,
         };
 
         if mode != Mode::Game {
             let (mut running, mut queued) = count_bg(&snap, &self.cfg);
-            self.adjust(mode, running, queued, mem, now_secs);
+            self.adjust(mode, running, queued, mem, hw, now_secs);
             let base = self.base_slots(mode);
 
             if self.evict(&snap, mode, base, mem, now_secs) {
@@ -756,7 +779,10 @@ where
                 }
             }
 
-            let target = base.saturating_sub(self.shrink).max(1);
+            let mut target = base.saturating_sub(self.shrink).max(1);
+            if self.cfg.power.throttle_on_battery && hw.on_battery {
+                target = target.min(self.cfg.power.battery_slots.max(1));
+            }
             let room = if self.short_of_memory(mode, mem).is_some() {
                 0
             } else {
@@ -1075,6 +1101,7 @@ mod tests {
 
     struct MockSystem {
         mem: RefCell<MemoryMetrics>,
+        hw: RefCell<HardwareState>,
         props: RefCell<Vec<String>>,
         stopping: bool,
         boot_window: Option<BootWindow>,
@@ -1089,6 +1116,7 @@ mod tests {
                     batch_pressure_avg60: 0.0,
                     system_pressure_avg10: 0.0,
                 }),
+                hw: RefCell::new(HardwareState::default()),
                 props: RefCell::new(Vec::new()),
                 stopping: false,
                 boot_window: None,
@@ -1099,6 +1127,9 @@ mod tests {
     impl SystemInterface for MockSystem {
         fn memory_metrics(&self, _batch_slice: &str) -> MemoryMetrics {
             *self.mem.borrow()
+        }
+        fn hardware_state(&self) -> HardwareState {
+            *self.hw.borrow()
         }
         fn set_unit_property(&self, unit: &str, property: &str, value: &str) -> Result<()> {
             self.props
@@ -1387,5 +1418,36 @@ mod tests {
         assert_eq!(res.resumed_groups, vec!["cpu"]);
         assert_eq!(res.skipped_game_groups, vec!["gpu"]);
         Ok(())
+    }
+
+    #[test]
+    fn battery_and_high_temperature_throttle_background_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path().to_path_buf());
+        let snap = QueueSnapshot {
+            groups: base_groups(),
+            tasks: vec![
+                task(1, "cpu", TaskState::Running, 0, "2026-12-12T10:00:01Z"),
+                task(2, "cpu", TaskState::Running, 0, "2026-12-12T10:00:02Z"),
+                task(3, "cpu", TaskState::Running, 0, "2026-12-12T10:00:03Z"),
+            ],
+        };
+        let sys = MockSystem::default();
+        sys.hw.borrow_mut().on_battery = true;
+        sys.hw.borrow_mut().cpu_temp_c = Some(92.0);
+        let mut gov = Governor::new(
+            Config::default(),
+            paths,
+            MockBackend::with_snapshot(snap),
+            sys,
+            MockIdle(false),
+            MockGame(None),
+            100,
+        );
+        let r = gov.tick(100);
+        assert_eq!(r.slots, Some(1));
+        assert!(r.on_battery);
+        assert_eq!(r.max_temp_c, Some(92.0));
+        assert_eq!(gov.state().paused, vec![2, 3]);
     }
 }

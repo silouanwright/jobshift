@@ -59,8 +59,19 @@ provider = "auto"
 # auto | amd | nvidia | none
 provider = "auto"
 desktop_reserve = "1536M"
+# Opportunistically apply Linux 6.14+ kernel dmem.max VRAM ceiling when delegated
+use_dmem_cgroup = true
 # Optional explicit AMD DRM card path (auto-detected if omitted)
 # sysfs_device = "/sys/class/drm/card1/device"
+
+[thermal]
+enabled = true
+throttle_above_c = 88.0
+resume_below_c = 80.0
+
+[power]
+throttle_on_battery = true
+battery_slots = 1
 
 [game]
 enabled = true
