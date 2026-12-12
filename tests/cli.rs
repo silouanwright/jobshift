@@ -176,3 +176,33 @@ fn status_homepage_format_outputs_flat_widget_fields() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+#[test]
+fn completions_generate_for_bash_zsh_and_fish() -> Result<(), Box<dyn std::error::Error>> {
+    for (shell, expected) in [
+        ("bash", "jobshift"),
+        ("zsh", "jobshift"),
+        ("fish", "jobshift"),
+    ] {
+        Command::cargo_bin("jobshift")?
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_json_emits_structured_checks() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "backend_timeout_seconds = 1\n")?;
+    let output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args(["--config", cfg_path.to_str().unwrap(), "doctor", "--json"])
+        .output()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert!(parsed.get("checks").and_then(|v| v.as_array()).is_some());
+    Ok(())
+}

@@ -1065,6 +1065,12 @@ mod tests {
         fn set_priority(&self, _priority: i32, _ids: &[usize]) -> Result<()> {
             Ok(())
         }
+        fn task_log(&self, id: usize, _lines: Option<usize>) -> Result<String> {
+            Ok(format!("log for task {id}\n"))
+        }
+        fn follow_log(&self, _id: usize) -> Result<()> {
+            Ok(())
+        }
     }
 
     struct MockSystem {

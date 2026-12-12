@@ -1,11 +1,12 @@
 use crate::backend::{
-    AddTaskRequest, GroupStatus, PueueCliBackend, QueueBackend, QueueSnapshot, TaskState,
-    shell_join,
+    AddTaskRequest, GroupStatus, PueueCliBackend, QueueBackend, QueueSnapshot, Task, TaskResult,
+    TaskState, shell_join,
 };
 use crate::config::{
     Config, StatePaths, StatusExportFormat, default_config_path, parse_duration_secs,
     parse_size_bytes,
 };
+use crate::doctor::{format_doctor_report, run_doctor};
 use crate::error::{Error, Result};
 use crate::game::{self, LinuxGameDetector};
 use crate::governor::{
@@ -70,8 +71,29 @@ pub enum Commands {
     /// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
     Submit(SubmitArgs),
 
+    /// List tasks cleanly (defaults to active + recent failed tasks, omitting historical Done noise)
+    List(ListArgs),
+
+    /// Show or stream logs for a task
+    Log(LogArgs),
+
+    /// Kill one or more running or queued tasks
+    Cancel(CancelArgs),
+
+    /// Restart failed or killed tasks in place
+    Retry(RetryArgs),
+
+    /// Live-refreshing terminal view of governor mode, lanes, and active jobs
+    Watch(WatchArgs),
+
     /// Show live governor mode, memory/PSI pressure, lane capacity, and hints
     Status(StatusArgs),
+
+    /// Verify system prerequisites (pueued slice, cgroups v2, PSI, GPU, idle, jobshiftd)
+    Doctor(DoctorArgs),
+
+    /// Generate shell completions for bash, zsh, or fish
+    Completions(CompletionsArgs),
 
     /// Temporarily override governor mode (low | full | auto)
     Mode(ModeArgs),
@@ -139,6 +161,106 @@ pub enum StatusFormatArg {
     Text,
     Json,
     Homepage,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ListStateArg {
+    Active,
+    Running,
+    Queued,
+    Paused,
+    Stashed,
+    Failed,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+/// List tasks cleanly (defaults to active + recent failed tasks)
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct ListArgs {
+    /// Filter by group (e.g. cpu, gpu, prio, default)
+    #[usage(short = 'g', long)]
+    pub group: Option<String>,
+
+    /// Filter by task state (default: active)
+    #[usage(short = 's', long, value_enum)]
+    pub state: Option<ListStateArg>,
+
+    /// Maximum rows to display (default: 50)
+    #[usage(short = 'n', long)]
+    pub limit: Option<usize>,
+
+    /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Show or stream logs for a task
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct LogArgs {
+    /// Task ID
+    pub id: usize,
+
+    /// Stream live output as the task runs
+    #[usage(short = 'f', long)]
+    pub follow: bool,
+
+    /// Show only the last N lines
+    #[usage(short = 'n', long)]
+    pub lines: Option<usize>,
+}
+
+/// Kill one or more running or queued tasks
+#[derive(Debug, Args)]
+#[usage(effect = "destructive")]
+pub struct CancelArgs {
+    /// Task IDs to kill
+    #[usage(var_min = 1)]
+    pub ids: Vec<usize>,
+}
+
+/// Restart failed or killed tasks in place
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct RetryArgs {
+    /// Task IDs to restart in place
+    #[usage(var_min = 1)]
+    pub ids: Vec<usize>,
+}
+
+/// Live-refreshing terminal view of governor mode, lanes, and active jobs
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct WatchArgs {
+    /// Refresh interval in seconds (default: 3)
+    #[usage(short = 'n', long)]
+    pub interval: Option<u64>,
+}
+
+/// Verify system prerequisites (pueued slice, cgroups v2, PSI, GPU, idle, jobshiftd)
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct DoctorArgs {
+    /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Generate shell completions for bash, zsh, or fish
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct CompletionsArgs {
+    /// Target shell: bash, zsh, or fish
+    #[usage(value_enum)]
+    pub shell: ShellArg,
 }
 
 /// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
@@ -551,6 +673,61 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Commands::Priority(PriorityArgs { level, ids }) => backend.set_priority(level, &ids),
         Commands::Submit(args) => handle_submit(&cfg, &backend, args),
+        Commands::List(args) => handle_list(&backend, args),
+        Commands::Log(args) => {
+            if args.follow {
+                backend.follow_log(args.id)
+            } else {
+                let text = backend.task_log(args.id, args.lines)?;
+                print!("{text}");
+                Ok(())
+            }
+        }
+        Commands::Cancel(args) => {
+            backend.kill_tasks(&args.ids)?;
+            println!("cancelled {:?}", args.ids);
+            Ok(())
+        }
+        Commands::Retry(args) => {
+            backend.restart_in_place(&args.ids, false)?;
+            println!("restarted {:?}", args.ids);
+            Ok(())
+        }
+        Commands::Watch(args) => {
+            let secs = args.interval.unwrap_or(3).max(1);
+            loop {
+                print!("\x1b[2J\x1b[H");
+                let now = now_secs();
+                let status = build_status(&cfg, &paths, &backend, now);
+                let mut stdout = std::io::stdout().lock();
+                format_status(&status, &mut stdout)?;
+                writeln!(stdout)?;
+                if let Ok(snap) = backend.snapshot() {
+                    let rows = filter_tasks(&snap, None, ListStateArg::Active, 25);
+                    format_task_table(&rows, &mut stdout)?;
+                }
+                stdout.flush()?;
+                drop(stdout);
+                std::thread::sleep(Duration::from_secs(secs));
+            }
+        }
+        Commands::Doctor(DoctorArgs { json }) => {
+            let report = run_doctor(&cfg, &paths, &backend, now_secs());
+            let mut stdout = std::io::stdout().lock();
+            if json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+            } else {
+                format_doctor_report(&report, &mut stdout)?;
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::Completions(CompletionsArgs { shell }) => {
+            print!("{}", generate_completions(shell));
+            Ok(())
+        }
         Commands::Exec(args) => handle_exec(&cfg, &paths, &sys, args),
         Commands::MayStart(MayStartArgs { container }) => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
@@ -710,6 +887,137 @@ pub fn plan_submission(cfg: &Config, args: &SubmitArgs) -> Result<AddTaskRequest
         after: args.after.clone(),
         command: shell_join(&cmd_parts),
     })
+}
+
+pub fn filter_tasks(
+    snap: &QueueSnapshot,
+    group: Option<&str>,
+    state: ListStateArg,
+    limit: usize,
+) -> Vec<Task> {
+    let mut rows: Vec<Task> = snap
+        .tasks
+        .iter()
+        .filter(|t| group.is_none_or(|g| t.group == g))
+        .filter(|t| match state {
+            ListStateArg::Active => {
+                matches!(
+                    t.state,
+                    TaskState::Running | TaskState::Paused | TaskState::Queued | TaskState::Stashed
+                ) || (t.state == TaskState::Done && matches!(t.result, Some(TaskResult::Failed(_))))
+            }
+            ListStateArg::Running => t.state == TaskState::Running,
+            ListStateArg::Queued => t.state == TaskState::Queued,
+            ListStateArg::Paused => t.state == TaskState::Paused,
+            ListStateArg::Stashed => t.state == TaskState::Stashed,
+            ListStateArg::Failed => {
+                t.state == TaskState::Done
+                    && matches!(t.result, Some(TaskResult::Failed(_) | TaskResult::Killed))
+            }
+            ListStateArg::All => true,
+        })
+        .cloned()
+        .collect();
+
+    rows.sort_by_key(|t| {
+        let rank = match t.state {
+            TaskState::Running => 0,
+            TaskState::Paused => 1,
+            TaskState::Queued => 2,
+            TaskState::Stashed => 3,
+            TaskState::Locked => 4,
+            TaskState::Done => 5,
+        };
+        (rank, t.id)
+    });
+    if rows.len() > limit {
+        rows.truncate(limit);
+    }
+    rows
+}
+
+pub fn format_task_table(tasks: &[Task], mut w: impl Write) -> Result<()> {
+    if tasks.is_empty() {
+        writeln!(w, "no matching tasks")?;
+        return Ok(());
+    }
+    writeln!(
+        w,
+        "{:<6} {:<8} {:<10} {:<5} LABEL",
+        "ID", "GROUP", "STATE", "PRIO"
+    )?;
+    for t in tasks {
+        let state = match (&t.state, &t.result) {
+            (TaskState::Done, Some(TaskResult::Success)) => "Done".to_string(),
+            (TaskState::Done, Some(TaskResult::Killed)) => "Killed".to_string(),
+            (TaskState::Done, Some(TaskResult::Failed(_))) => "Failed".to_string(),
+            (other, _) => format!("{other:?}"),
+        };
+        writeln!(
+            w,
+            "{:<6} {:<8} {:<10} {:<5} {}",
+            t.id, t.group, state, t.priority, t.label
+        )?;
+    }
+    Ok(())
+}
+
+fn handle_list<B: QueueBackend>(backend: &B, args: ListArgs) -> Result<()> {
+    let snap = backend.snapshot()?;
+    let state = args.state.unwrap_or(ListStateArg::Active);
+    let limit = args.limit.unwrap_or(50);
+    let rows = filter_tasks(&snap, args.group.as_deref(), state, limit);
+    let mut stdout = std::io::stdout().lock();
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&rows)?)?;
+    } else {
+        format_task_table(&rows, &mut stdout)?;
+    }
+    Ok(())
+}
+
+pub fn generate_completions(shell: ShellArg) -> String {
+    let shell_name = match shell {
+        ShellArg::Bash => "bash",
+        ShellArg::Zsh => "zsh",
+        ShellArg::Fish => "fish",
+    };
+    // Prefer rich dynamic completions from `usage` CLI when installed.
+    if let Ok(mut child) = Command::new("usage")
+        .args(["generate", "completion", shell_name, "jobshift", "-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(Cli::to_kdl().as_bytes());
+        }
+        if let Ok(out) = child.wait_with_output()
+            && out.status.success()
+            && !out.stdout.is_empty()
+        {
+            return String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+    }
+
+    let cmds = "submit list log cancel retry watch status doctor completions mode signal priority exec may-start game-status daemon release recover service config spec";
+    match shell {
+        ShellArg::Bash => format!(
+            "_jobshift_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _jobshift_completions jobshift\n"
+        ),
+        ShellArg::Zsh => format!(
+            "#compdef jobshift\n_jobshift() {{\n  local -a subcmds\n  subcmds=({})\n  _describe 'command' subcmds\n}}\ncompdef _jobshift jobshift\n",
+            cmds.split_whitespace()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        ShellArg::Fish => cmds
+            .split_whitespace()
+            .map(|c| format!("complete -c jobshift -f -n '__fish_use_subcommand' -a '{c}'\n"))
+            .collect(),
+    }
 }
 
 fn handle_submit<B: QueueBackend>(cfg: &Config, backend: &B, args: SubmitArgs) -> Result<()> {

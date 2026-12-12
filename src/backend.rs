@@ -78,6 +78,8 @@ pub trait QueueBackend {
     fn pause_group(&self, group: &str, wait_only: bool) -> Result<()>;
     fn start_group(&self, group: &str) -> Result<()>;
     fn set_priority(&self, priority: i32, ids: &[usize]) -> Result<()>;
+    fn task_log(&self, id: usize, lines: Option<usize>) -> Result<String>;
+    fn follow_log(&self, id: usize) -> Result<()>;
 }
 
 #[derive(Debug, Clone)]
@@ -303,6 +305,30 @@ impl QueueBackend for PueueCliBackend {
             return Err(Error::CommandFailed {
                 cmd: format!("pueue edit (priority {priority})"),
                 detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn task_log(&self, id: usize, lines: Option<usize>) -> Result<String> {
+        let id_s = id.to_string();
+        if let Some(n) = lines {
+            let n_s = n.to_string();
+            self.run_pueue(&["log", "--lines", &n_s, &id_s])
+        } else {
+            self.run_pueue(&["log", &id_s])
+        }
+    }
+
+    fn follow_log(&self, id: usize) -> Result<()> {
+        let status = Command::new(&self.binary)
+            .args(["follow", &id.to_string()])
+            .envs(LinuxSystem::user_env())
+            .status()?;
+        if !status.success() {
+            return Err(Error::CommandFailed {
+                cmd: format!("{} follow {id}", self.binary),
+                detail: format!("exit status {status}"),
             });
         }
         Ok(())
