@@ -44,7 +44,9 @@ const WRAPPERS: &[&str] = &[
 pub struct ProcEntry {
     pub pid: i32,
     pub ppid: i32,
-    pub identity: String,
+    pub identity: Option<String>,
+    pub cmd0: String,
+    pub cgroup: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,31 +261,41 @@ pub fn process_identity(argv: &[String]) -> Option<String> {
 }
 
 pub fn find_matching_game(patterns: &[Regex], procs: &[ProcEntry]) -> Option<String> {
-    procs
-        .iter()
-        .find(|p| patterns.iter().any(|re| re.is_match(&p.identity)))
-        .map(|p| p.identity.clone())
+    procs.iter().find_map(|p| {
+        let ident = p.identity.as_deref()?;
+        if patterns.iter().any(|re| re.is_match(ident)) {
+            Some(ident.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 pub fn find_unmanaged_job_pids(patterns: &[Regex], procs: &[ProcEntry]) -> Vec<i32> {
     let pueued_roots: Vec<i32> = procs
         .iter()
-        .filter(|p| {
-            let cmd0 = p.identity.split_whitespace().next().unwrap_or("");
-            cmd0.rsplit('/').next() == Some("pueued")
-        })
+        .filter(|p| p.cmd0.rsplit('/').next() == Some("pueued"))
         .map(|p| p.pid)
         .collect();
     let pueue_tree = descendants(procs, &pueued_roots);
+    let managed_by_slice: HashSet<i32> = procs
+        .iter()
+        .filter(|p| p.cgroup.contains("/batch.slice/") || p.cgroup.contains("/prio.slice/"))
+        .map(|p| p.pid)
+        .collect();
 
     let roots: Vec<i32> = procs
         .iter()
-        .filter(|p| patterns.iter().any(|re| re.is_match(&p.identity)))
+        .filter(|p| {
+            p.identity
+                .as_deref()
+                .is_some_and(|ident| patterns.iter().any(|re| re.is_match(ident)))
+        })
         .map(|p| p.pid)
         .collect();
     let mut pids: Vec<i32> = descendants(procs, &roots)
-        .difference(&pueue_tree)
-        .copied()
+        .into_iter()
+        .filter(|pid| !pueue_tree.contains(pid) && !managed_by_slice.contains(pid))
         .collect();
     pids.sort_unstable();
     pids
@@ -361,9 +373,9 @@ fn scan_user_processes() -> Vec<ProcEntry> {
             .split(|b| *b == 0)
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
-        let Some(identity) = process_identity(&argv) else {
-            continue;
-        };
+        let cmd0 = argv.first().cloned().unwrap_or_default();
+        let identity = process_identity(&argv);
+        let cgroup = fs::read_to_string(path.join("cgroup")).unwrap_or_default();
         let Ok(stat) = fs::read_to_string(path.join("stat")) else {
             continue;
         };
@@ -378,6 +390,8 @@ fn scan_user_processes() -> Vec<ProcEntry> {
             pid,
             ppid,
             identity,
+            cmd0,
+            cgroup,
         });
     }
     procs
@@ -608,22 +622,35 @@ mod tests {
     }
 
     #[test]
-    fn excludes_pueue_descendants_from_unmanaged_jobs() {
+    fn excludes_pueue_descendants_through_shells_and_slices_from_unmanaged_jobs() {
         let procs = vec![
             ProcEntry {
                 pid: 100,
                 ppid: 1,
-                identity: "/usr/bin/pueued".into(),
+                identity: Some("/usr/bin/pueued".into()),
+                cmd0: "/usr/bin/pueued".into(),
+                cgroup: "0::/user.slice/pueued.service".into(),
             },
             ProcEntry {
                 pid: 101,
                 ppid: 100,
-                identity: "/home/u/venvs/kraken/bin/kraken ocr".into(),
+                identity: None,
+                cmd0: "/bin/sh".into(),
+                cgroup: "0::/user.slice/batch.slice/scope-1".into(),
+            },
+            ProcEntry {
+                pid: 102,
+                ppid: 101,
+                identity: Some("/home/u/venvs/kraken/bin/kraken ocr".into()),
+                cmd0: "/home/u/venvs/kraken/bin/kraken".into(),
+                cgroup: "0::/user.slice/batch.slice/scope-1".into(),
             },
             ProcEntry {
                 pid: 200,
                 ppid: 1,
-                identity: "/home/u/venvs/kraken/bin/kraken manual".into(),
+                identity: Some("/home/u/venvs/kraken/bin/kraken manual".into()),
+                cmd0: "/home/u/venvs/kraken/bin/kraken".into(),
+                cgroup: "0::/user.slice/app.slice/terminal".into(),
             },
         ];
         let pats = vec![Regex::new("venvs/kraken/bin/kraken").unwrap()];
