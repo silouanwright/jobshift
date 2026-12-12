@@ -1,6 +1,6 @@
 use crate::backend::{QueueBackend, TaskState};
 use crate::config::{
-    GameConfig, GameGroupAction, StatePaths, read_json_or_default, write_json_atomic,
+    GameConfig, GameGroupAction, GamePreset, StatePaths, read_json_or_default, write_json_atomic,
 };
 use crate::error::{Error, Result};
 use crate::gpu::{container_state, docker_cmd};
@@ -45,6 +45,7 @@ pub struct ProcEntry {
     pub pid: i32,
     pub ppid: i32,
     pub identity: Option<String>,
+    pub cmdline: String,
     pub cmd0: String,
     pub cgroup: String,
 }
@@ -151,24 +152,49 @@ pub trait GameDetector {
 pub struct LinuxGameDetector {
     use_gamemode_dbus: bool,
     game_patterns: Vec<Regex>,
+    preset_cmdline_patterns: Vec<Regex>,
+    ignore_patterns: Vec<Regex>,
     job_patterns: Vec<Regex>,
 }
 
 impl LinuxGameDetector {
     pub fn new(cfg: &GameConfig) -> Result<Self> {
-        let game_patterns = cfg
-            .games
-            .iter()
-            .map(|p| {
-                RegexBuilder::new(p)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|source| Error::InvalidRegex {
-                        pattern: p.clone(),
-                        source,
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut raw_games = cfg.games.clone();
+        if let Ok(extra) = std::env::var("JOBSHIFT_EXTRA_GAMES") {
+            for pat in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                raw_games.push(pat.to_string());
+            }
+        }
+        Self::from_parts(cfg, &raw_games)
+    }
+
+    pub fn from_parts(cfg: &GameConfig, raw_games: &[String]) -> Result<Self> {
+        let game_patterns = compile_ci_regexes(raw_games)?;
+        let ignore_patterns = compile_ci_regexes(&cfg.ignore_games)?;
+
+        let mut raw_presets: Vec<String> = Vec::new();
+        for preset in &cfg.presets {
+            match preset {
+                GamePreset::Gamemode => {}
+                GamePreset::Steam => {
+                    raw_presets.push(r"reaper\s+SteamLaunch\s+AppId=\d+".to_string());
+                }
+                GamePreset::Gamescope => {
+                    raw_presets.push(r"(^|/)gamescope(\s|$)".to_string());
+                }
+                GamePreset::Umu => {
+                    raw_presets.push(r"(^|/)umu-run(\s|$)".to_string());
+                }
+                GamePreset::Emulators => {
+                    raw_presets.push(
+                        r"(^|/)(dolphin-emu|rpcs3|pcsx2|ryujinx|yuzu|sudachi|eden|cemu|retroarch|azahar|duckstation|ppsspp)([^/]*(\s|$))"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        let preset_cmdline_patterns = compile_ci_regexes(&raw_presets)?;
+
         let job_patterns = cfg
             .jobs
             .iter()
@@ -179,9 +205,15 @@ impl LinuxGameDetector {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+
+        let use_gamemode_dbus =
+            cfg.use_gamemode_dbus || cfg.presets.contains(&GamePreset::Gamemode);
+
         Ok(Self {
-            use_gamemode_dbus: cfg.use_gamemode_dbus,
+            use_gamemode_dbus,
             game_patterns,
+            preset_cmdline_patterns,
+            ignore_patterns,
             job_patterns,
         })
     }
@@ -211,16 +243,36 @@ impl LinuxGameDetector {
     }
 }
 
+fn compile_ci_regexes(patterns: &[String]) -> Result<Vec<Regex>> {
+    patterns
+        .iter()
+        .map(|p| {
+            RegexBuilder::new(p)
+                .case_insensitive(true)
+                .build()
+                .map_err(|source| Error::InvalidRegex {
+                    pattern: p.clone(),
+                    source,
+                })
+        })
+        .collect()
+}
+
 impl GameDetector for LinuxGameDetector {
     fn detect_game(&self) -> Option<String> {
         if self.gamemode_active() {
             return Some("Feral GameMode active".to_string());
         }
-        if self.game_patterns.is_empty() {
+        if self.game_patterns.is_empty() && self.preset_cmdline_patterns.is_empty() {
             return None;
         }
         let procs = scan_user_processes();
-        find_matching_game(&self.game_patterns, &procs)
+        find_matching_game(
+            &self.game_patterns,
+            &self.preset_cmdline_patterns,
+            &self.ignore_patterns,
+            &procs,
+        )
     }
 
     fn matching_unmanaged_job_pids(&self) -> Vec<i32> {
@@ -260,14 +312,30 @@ pub fn process_identity(argv: &[String]) -> Option<String> {
     if ident.is_empty() { None } else { Some(ident) }
 }
 
-pub fn find_matching_game(patterns: &[Regex], procs: &[ProcEntry]) -> Option<String> {
+pub fn find_matching_game(
+    patterns: &[Regex],
+    preset_cmdline_patterns: &[Regex],
+    ignore_patterns: &[Regex],
+    procs: &[ProcEntry],
+) -> Option<String> {
     procs.iter().find_map(|p| {
         let ident = p.identity.as_deref()?;
-        if patterns.iter().any(|re| re.is_match(ident)) {
-            Some(ident.to_string())
-        } else {
-            None
+        if ignore_patterns
+            .iter()
+            .any(|re| re.is_match(ident) || re.is_match(&p.cmdline))
+        {
+            return None;
         }
+        if patterns.iter().any(|re| re.is_match(ident)) {
+            return Some(ident.to_string());
+        }
+        if preset_cmdline_patterns
+            .iter()
+            .any(|re| re.is_match(&p.cmdline))
+        {
+            return Some(ident.to_string());
+        }
+        None
     })
 }
 
@@ -371,9 +439,11 @@ fn scan_user_processes() -> Vec<ProcEntry> {
         };
         let argv: Vec<String> = cmdline
             .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
         let cmd0 = argv.first().cloned().unwrap_or_default();
+        let cmdline_joined = argv.join(" ");
         let identity = process_identity(&argv);
         let cgroup = fs::read_to_string(path.join("cgroup")).unwrap_or_default();
         let Ok(stat) = fs::read_to_string(path.join("stat")) else {
@@ -390,6 +460,7 @@ fn scan_user_processes() -> Vec<ProcEntry> {
             pid,
             ppid,
             identity,
+            cmdline: cmdline_joined,
             cmd0,
             cgroup,
         });
@@ -628,6 +699,7 @@ mod tests {
                 pid: 100,
                 ppid: 1,
                 identity: Some("/usr/bin/pueued".into()),
+                cmdline: "/usr/bin/pueued".into(),
                 cmd0: "/usr/bin/pueued".into(),
                 cgroup: "0::/user.slice/pueued.service".into(),
             },
@@ -635,6 +707,7 @@ mod tests {
                 pid: 101,
                 ppid: 100,
                 identity: None,
+                cmdline: "/bin/sh -c kraken".into(),
                 cmd0: "/bin/sh".into(),
                 cgroup: "0::/user.slice/batch.slice/scope-1".into(),
             },
@@ -642,6 +715,7 @@ mod tests {
                 pid: 102,
                 ppid: 101,
                 identity: Some("/home/u/venvs/kraken/bin/kraken ocr".into()),
+                cmdline: "/home/u/venvs/kraken/bin/kraken ocr".into(),
                 cmd0: "/home/u/venvs/kraken/bin/kraken".into(),
                 cgroup: "0::/user.slice/batch.slice/scope-1".into(),
             },
@@ -649,12 +723,86 @@ mod tests {
                 pid: 200,
                 ppid: 1,
                 identity: Some("/home/u/venvs/kraken/bin/kraken manual".into()),
+                cmdline: "/home/u/venvs/kraken/bin/kraken manual".into(),
                 cmd0: "/home/u/venvs/kraken/bin/kraken".into(),
                 cgroup: "0::/user.slice/app.slice/terminal".into(),
             },
         ];
         let pats = vec![Regex::new("venvs/kraken/bin/kraken").unwrap()];
         assert_eq!(find_unmanaged_job_pids(&pats, &procs), vec![200]);
+    }
+
+    #[test]
+    fn presets_detect_steam_umu_gamescope_and_respect_ignore_games() -> Result<()> {
+        let cfg = GameConfig {
+            games: vec![r"Overwatch\.exe".into()],
+            ..Default::default()
+        };
+        let det = LinuxGameDetector::from_parts(&cfg, &cfg.games)?;
+
+        let steam_client = ProcEntry {
+            pid: 10,
+            ppid: 1,
+            identity: Some("/usr/lib/steam/steam".into()),
+            cmdline: "/usr/lib/steam/steam -silent".into(),
+            cmd0: "/usr/lib/steam/steam".into(),
+            cgroup: String::new(),
+        };
+        let battlenet_under_umu = ProcEntry {
+            pid: 11,
+            ppid: 1,
+            identity: Some("/usr/bin/umu-run Battle.net.exe".into()),
+            cmdline: "/usr/bin/umu-run /games/Battle.net/Battle.net.exe".into(),
+            cmd0: "/usr/bin/umu-run".into(),
+            cgroup: String::new(),
+        };
+        // Neither Steam client nor Battle.net launcher should trigger game mode.
+        assert_eq!(
+            find_matching_game(
+                &det.game_patterns,
+                &det.preset_cmdline_patterns,
+                &det.ignore_patterns,
+                &[steam_client.clone(), battlenet_under_umu.clone()]
+            ),
+            None
+        );
+
+        let steam_game = ProcEntry {
+            pid: 12,
+            ppid: 10,
+            identity: Some("/home/u/.local/share/Steam/ubuntu12_32/reaper SteamLaunch".into()),
+            cmdline: "/home/u/.local/share/Steam/ubuntu12_32/reaper SteamLaunch AppId=1091500 -- /bin/game".into(),
+            cmd0: "/home/u/.local/share/Steam/ubuntu12_32/reaper".into(),
+            cgroup: String::new(),
+        };
+        assert!(
+            find_matching_game(
+                &det.game_patterns,
+                &det.preset_cmdline_patterns,
+                &det.ignore_patterns,
+                &[steam_client, battlenet_under_umu, steam_game]
+            )
+            .is_some()
+        );
+
+        let heroic_game = ProcEntry {
+            pid: 13,
+            ppid: 1,
+            identity: Some("/usr/bin/umu-run /games/Hades2/Hades2.exe".into()),
+            cmdline: "/usr/bin/umu-run /games/Hades2/Hades2.exe".into(),
+            cmd0: "/usr/bin/umu-run".into(),
+            cgroup: String::new(),
+        };
+        assert!(
+            find_matching_game(
+                &det.game_patterns,
+                &det.preset_cmdline_patterns,
+                &det.ignore_patterns,
+                &[heroic_game]
+            )
+            .is_some()
+        );
+        Ok(())
     }
 
     #[test]

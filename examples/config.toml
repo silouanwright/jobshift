@@ -65,10 +65,19 @@ desktop_reserve = "1536M"
 [game]
 enabled = true
 use_gamemode_dbus = true
+# Built-in game detector presets: gamemode, steam, gamescope, umu, emulators
+presets = ["gamemode", "steam", "gamescope", "umu"]
 resume_after_seconds = 30
 notify = true
-# Match only real game binaries, never persistent launchers
+# Additional custom game process regexes (also honors JOBSHIFT_EXTRA_GAMES="pat1,pat2")
 games = []
+# Persistent launchers that should never trigger game mode even under a preset
+ignore_games = [
+  'Battle\.net',
+  'EpicGamesLauncher\.exe',
+  'EADesktop\.exe',
+  'UbisoftConnect\.exe',
+]
 # Optional non-queued heavy process patterns to SIGSTOP during games
 jobs = []
 containers = []

@@ -262,14 +262,26 @@ pub enum GameGroupAction {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GamePreset {
+    Gamemode,
+    Steam,
+    Gamescope,
+    Umu,
+    Emulators,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GameConfig {
     pub enabled: bool,
     pub use_gamemode_dbus: bool,
+    pub presets: Vec<GamePreset>,
     pub resume_after_seconds: u64,
     pub notify: bool,
     pub games: Vec<String>,
+    pub ignore_games: Vec<String>,
     pub jobs: Vec<String>,
     pub containers: Vec<String>,
     pub stop_containers: Vec<String>,
@@ -285,9 +297,21 @@ impl Default for GameConfig {
         Self {
             enabled: true,
             use_gamemode_dbus: true,
+            presets: vec![
+                GamePreset::Gamemode,
+                GamePreset::Steam,
+                GamePreset::Gamescope,
+                GamePreset::Umu,
+            ],
             resume_after_seconds: 30,
             notify: true,
             games: Vec::new(),
+            ignore_games: vec![
+                r"Battle\.net".to_string(),
+                r"EpicGamesLauncher\.exe".to_string(),
+                r"EADesktop\.exe".to_string(),
+                r"UbisoftConnect\.exe".to_string(),
+            ],
             jobs: Vec::new(),
             containers: Vec::new(),
             stop_containers: Vec::new(),
