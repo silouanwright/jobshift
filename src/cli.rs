@@ -3,7 +3,8 @@ use crate::backend::{
     shell_join,
 };
 use crate::config::{
-    Config, StatePaths, default_config_path, parse_duration_secs, parse_size_bytes,
+    Config, StatePaths, StatusExportFormat, default_config_path, parse_duration_secs,
+    parse_size_bytes,
 };
 use crate::error::{Error, Result};
 use crate::game::{self, LinuxGameDetector};
@@ -133,6 +134,13 @@ pub enum SignalArg {
     Active,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum StatusFormatArg {
+    Text,
+    Json,
+    Homepage,
+}
+
 /// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
 #[derive(Debug, Args)]
 #[usage(effect = "write", after_help = SUBMIT_AFTER_HELP)]
@@ -176,9 +184,13 @@ pub struct SubmitArgs {
 #[derive(Debug, Args)]
 #[usage(effect = "read")]
 pub struct StatusArgs {
-    /// Output machine-readable JSON
+    /// Output machine-readable JSON (shortcut for --format json)
     #[usage(long)]
     pub json: bool,
+
+    /// Output format: text, json, or homepage (flat JSON for gethomepage.dev customapi widget)
+    #[usage(long, value_enum)]
+    pub format: Option<StatusFormatArg>,
 }
 
 /// Temporarily override governor mode (low | full | auto)
@@ -372,6 +384,28 @@ pub struct LaneSummary {
     pub gpu_slots: usize,
 }
 
+#[derive(Debug, Serialize)]
+pub struct HomepageStatus {
+    pub mode: String,
+    pub background: String,
+    pub running: usize,
+    pub slots: usize,
+    pub paused: usize,
+    pub queued: usize,
+    pub evicted: usize,
+    pub priority: String,
+    pub gpu: String,
+    pub vram: String,
+    pub vram_used_gb: Option<f64>,
+    pub vram_total_gb: Option<f64>,
+    pub ram_available_gb: f64,
+    pub batch_mem_gb: f64,
+    pub memory_high: String,
+    pub machine_stalled_pct: f64,
+    pub game: String,
+    pub updated: String,
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     let config_path = cli.config.unwrap_or_else(default_config_path);
     let cfg = Config::load(&config_path)?;
@@ -491,13 +525,27 @@ pub fn run(cli: Cli) -> Result<()> {
             format_status(&status, &mut stdout)?;
             Ok(())
         }
-        Commands::Status(StatusArgs { json }) => {
-            let status = build_status(&cfg, &paths, &backend, now_secs());
+        Commands::Status(StatusArgs { json, format }) => {
+            let now = now_secs();
+            let effective = match (json, format) {
+                (_, Some(f)) => f,
+                (true, None) => StatusFormatArg::Json,
+                (false, None) => StatusFormatArg::Text,
+            };
             let mut stdout = std::io::stdout().lock();
-            if json {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&status)?)?;
-            } else {
-                format_status(&status, &mut stdout)?;
+            match effective {
+                StatusFormatArg::Text => {
+                    let status = build_status(&cfg, &paths, &backend, now);
+                    format_status(&status, &mut stdout)?;
+                }
+                StatusFormatArg::Json => {
+                    let status = build_status(&cfg, &paths, &backend, now);
+                    writeln!(stdout, "{}", serde_json::to_string_pretty(&status)?)?;
+                }
+                StatusFormatArg::Homepage => {
+                    let hp = build_homepage_status(&cfg, &paths, &backend, now);
+                    writeln!(stdout, "{}", serde_json::to_string_pretty(&hp)?)?;
+                }
             }
             Ok(())
         }
@@ -1020,6 +1068,113 @@ pub fn is_priority_dispatch_command(cmd_str: &str) -> bool {
     false
 }
 
+pub fn build_homepage_status<B: QueueBackend>(
+    cfg: &Config,
+    paths: &StatePaths,
+    backend: &B,
+    now: u64,
+) -> HomepageStatus {
+    let combined = build_status(cfg, paths, backend, now);
+    let gov = combined.governor.as_ref();
+    let lanes = combined.lanes.as_ref();
+
+    let mode = gov
+        .map(|g| g.mode.clone())
+        .unwrap_or_else(|| "stopped".to_string());
+    let running = lanes
+        .map(|l| l.background_running)
+        .or_else(|| gov.and_then(|g| g.running))
+        .unwrap_or(0);
+    let slots = gov
+        .and_then(|g| g.slots)
+        .or_else(|| lanes.map(|l| l.background_slots))
+        .unwrap_or(0);
+    let paused = lanes
+        .map(|l| l.background_paused)
+        .or_else(|| gov.map(|g| g.paused.len()))
+        .unwrap_or(0);
+    let queued = lanes
+        .map(|l| l.background_queued)
+        .or_else(|| gov.and_then(|g| g.queued))
+        .unwrap_or(0);
+    let evicted = gov.map(|g| g.evicted.len()).unwrap_or(0);
+
+    let background = if paused > 0 {
+        format!("{running}/{slots} ({paused} paused)")
+    } else {
+        format!("{running}/{slots}")
+    };
+    let priority = lanes
+        .map(|l| format!("{}/{}", l.priority_active, l.priority_slots))
+        .unwrap_or_else(|| format!("0/{}", cfg.groups.priority_slots));
+    let gpu = lanes
+        .map(|l| format!("{}/{}", l.gpu_active, l.gpu_slots))
+        .unwrap_or_else(|| format!("0/{}", cfg.groups.gpu_slots));
+
+    let vram_info = LinuxGpuProvider::new(cfg.gpu.clone()).vram();
+    let (vram, vram_used_gb, vram_total_gb) = match vram_info {
+        Some(v) => {
+            let gb = 1024_f64 * 1024.0 * 1024.0;
+            let used = ((v.used_bytes as f64 / gb) * 10.0).round() / 10.0;
+            let total = ((v.total_bytes as f64 / gb) * 10.0).round() / 10.0;
+            (
+                format!("{used:.1} / {total:.1} GB"),
+                Some(used),
+                Some(total),
+            )
+        }
+        None => ("—".to_string(), None, None),
+    };
+
+    let game_label = LinuxGameDetector::new(&cfg.game)
+        .ok()
+        .and_then(|det| {
+            use crate::game::GameDetector;
+            det.detect_game()
+        })
+        .map(|raw| {
+            let first = raw.split_whitespace().next().unwrap_or(&raw);
+            let normalized = first.replace('\\', "/");
+            let name = normalized.rsplit('/').next().unwrap_or(first);
+            format!("{name} running")
+        })
+        .unwrap_or_else(|| {
+            let hold = game::GameHoldState::load(paths, &LinuxSystem.boot_id());
+            if hold.is_active() {
+                "Resuming jobs".to_string()
+            } else {
+                "No game".to_string()
+            }
+        });
+
+    let updated = DateTime::<Utc>::from_timestamp(now as i64, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| now.to_string());
+
+    HomepageStatus {
+        mode,
+        background,
+        running,
+        slots,
+        paused,
+        queued,
+        evicted,
+        priority,
+        gpu,
+        vram,
+        vram_used_gb,
+        vram_total_gb,
+        ram_available_gb: gov.map(|g| g.available_gb).unwrap_or(0.0),
+        batch_mem_gb: gov.map(|g| g.batch_gb).unwrap_or(0.0),
+        memory_high: gov
+            .and_then(|g| g.memory_high.clone())
+            .unwrap_or_else(|| "-".to_string()),
+        machine_stalled_pct: gov.and_then(|g| g.machine_stalled).unwrap_or(0.0),
+        game: game_label,
+        updated,
+    }
+}
+
 fn run_status_hook_if_due<B: QueueBackend>(
     hook: &crate::config::StatusHookConfig,
     cfg: &Config,
@@ -1036,8 +1191,17 @@ fn run_status_hook_if_due<B: QueueBackend>(
     }
     *last_run = now;
     if let Some(ref dest) = hook.export_json_path {
-        let status = build_status(cfg, paths, backend, now);
-        if let Err(e) = crate::config::write_json_atomic(dest, &status) {
+        let res = match hook.format {
+            StatusExportFormat::Standard => {
+                let status = build_status(cfg, paths, backend, now);
+                crate::config::write_json_atomic(dest, &status)
+            }
+            StatusExportFormat::Homepage => {
+                let status = build_homepage_status(cfg, paths, backend, now);
+                crate::config::write_json_atomic(dest, &status)
+            }
+        };
+        if let Err(e) = res {
             eprintln!("jobshiftd: status hook json export failed: {e}");
         }
     }

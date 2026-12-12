@@ -17,6 +17,7 @@
     <a href="#how-it-works">How It Works</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#everyday-usage">Usage</a> ·
+    <a href="#homepage-dashboard-integration">Homepage</a> ·
     <a href="#configuration">Configuration</a> ·
     <a href="#comparison">Comparison</a>
   </p>
@@ -108,13 +109,13 @@ JobShift was distilled from months of running continuous OCR, TTS, and build que
 
 ## Comparison
 
-| Tool | Queue & Deps | Priority Fast Lane | Desktop Idle Scaling | PSI Evict & Requeue | GPU VRAM Gate (AMD + NV) | Auto Game Preempt | Reboot Recovery |
+| Tool | Job Queue | Priority Lane | Idle Scaling | Memory Evict & Requeue | GPU VRAM Gate (AMD + NV) | Auto Game Pause | Reboot Recovery |
 |---|---|---|---|---|---|---|---|
-| **JobShift** | Yes (via `pueue`) | **Yes (`prio.slice`)** | **Yes (pluggable)** | **Yes** | **Yes (ROCm + NV)** | **Yes (presets + D-Bus)** | **Yes** |
+| **JobShift** | Yes (via `pueue`) | **Yes (`prio.slice`)** | **Yes (pluggable)** | **Yes (PSI + RAM)** | **Yes (ROCm + NV)** | **Yes (presets + D-Bus)** | **Yes** |
 | **Pueue** | Yes | Manual groups | No | No | No | No | No (pauses groups) |
 | **gflow / runqd** | Yes | Queue ordering | No | No | NVIDIA-centric | No | Partial (`tmux`) |
 | **task-spooler-gpu** | Basic | No | No | No | NVIDIA only | No | No |
-| **systemd-oomd / earlyoom** | No | No | No | Kills (no requeue) | No | No | N/A |
+| **systemd-oomd / earlyoom** | No | No | No | Kills permanently | No | No | N/A |
 | **Feral GameMode** | No | No | No | No | No | Opt-in wrapper | No |
 
 ---
@@ -193,6 +194,44 @@ override: none (auto)
 hint: priority lane has 3/3 slots free — use `jobshift submit --priority ...` for interactive work (<=1h) instead of waiting behind 12 queued background jobs
 hint: 1 background tasks are Paused by the governor and resume automatically; do not manually start them
 ```
+
+---
+
+## Homepage Dashboard Integration
+
+JobShift exports flat JSON built for the [`customapi` widget](https://gethomepage.dev/widgets/services/customapi/) in [Homepage (`gethomepage.dev`)](https://gethomepage.dev/):
+
+1. Enable periodic JSON export in `~/.config/jobshift/config.toml` (pointed at a static path your web server or Homepage serves):
+
+```toml
+[status_hook]
+interval_seconds = 30
+format = "homepage"
+export_json_path = "/srv/homepage/status/jobshift.json"
+```
+
+2. Add a tile to Homepage's `services.yaml`:
+
+```yaml
+- JobShift:
+    icon: mdi-layers-triple
+    description: Desktop batch & GPU orchestrator
+    widget:
+      type: customapi
+      url: http://localhost/status/jobshift.json
+      refreshInterval: 30000
+      mappings:
+        - field: mode
+          label: Mode
+        - field: background
+          label: CPU Jobs
+        - field: vram
+          label: VRAM
+        - field: game
+          label: Game
+```
+
+You can also inspect the exact JSON payload on demand with `jobshift status --format homepage`.
 
 ---
 

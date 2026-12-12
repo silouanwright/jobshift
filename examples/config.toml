@@ -90,8 +90,10 @@ cpu = "requeue"
 
 [status_hook]
 interval_seconds = 60
-# Optional path to export full JSON status periodically
-# export_json_path = "/path/to/status/jobs.json"
-# Optional command run periodically (e.g. to refresh a dashboard)
+# standard | homepage (flat JSON for gethomepage.dev customapi widget)
+format = "standard"
+# Optional path to export JSON status periodically
+# export_json_path = "/path/to/homepage/status/jobshift.json"
+# Optional command run periodically (e.g. to refresh a custom dashboard)
 # command = "/home/user/.local/bin/my-dashboard-refresh"
 

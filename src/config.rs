@@ -321,10 +321,19 @@ impl Default for GameConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusExportFormat {
+    #[default]
+    Standard,
+    Homepage,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct StatusHookConfig {
     pub interval_seconds: u64,
+    pub format: StatusExportFormat,
     pub export_json_path: Option<PathBuf>,
     pub command: Option<String>,
 }
@@ -333,6 +342,7 @@ impl Default for StatusHookConfig {
     fn default() -> Self {
         Self {
             interval_seconds: 60,
+            format: StatusExportFormat::Standard,
             export_json_path: None,
             command: None,
         }

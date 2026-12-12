@@ -140,3 +140,39 @@ fn spec_command_outputs_valid_usage_kdl() -> Result<(), Box<dyn std::error::Erro
         .stdout(predicate::str::contains("effect=destructive"));
     Ok(())
 }
+
+#[test]
+fn status_homepage_format_outputs_flat_widget_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "backend_timeout_seconds = 1\n")?;
+    let output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "status",
+            "--format",
+            "homepage",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output)?;
+    for key in [
+        "mode",
+        "background",
+        "priority",
+        "gpu",
+        "vram",
+        "ram_available_gb",
+        "game",
+        "updated",
+    ] {
+        assert!(parsed.get(key).is_some(), "missing key {key}");
+    }
+    Ok(())
+}
