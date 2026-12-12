@@ -1,4 +1,3 @@
-use clap::Parser;
 use jobshift::cli::{self, Cli};
 
 fn main() {

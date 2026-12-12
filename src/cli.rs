@@ -18,13 +18,13 @@ use crate::service::{
 };
 use crate::system::{LinuxSystem, SystemInterface};
 use chrono::{DateTime, Local, Utc};
-use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use usage_rs::{Args, Cli as UsageCli, Subcommands, ValueEnum};
 
 const SUBMIT_AFTER_HELP: &str = "\
 LANE DECISION TABLE (choose before submitting):
@@ -45,94 +45,73 @@ EXAMPLES:
   jobshift submit --priority cpu run-tests -- cargo test
   jobshift submit gpu tts-book --vram 11G --container tts-bakeoff -- ./record.sh";
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "jobshift",
-    version,
-    about = "Desktop-aware Linux job orchestrator over pueue and systemd user slices",
-    long_about = "Desktop-aware Linux job orchestrator over pueue and systemd user slices.\n\nRuns heavy background jobs at idle priority while protecting interactive desktop responsiveness, priority fast-lane jobs, RAM/PSI headroom, GPU VRAM, and gaming sessions."
+/// Desktop-aware Linux job orchestrator over pueue and systemd user slices.
+///
+/// Runs heavy background jobs at idle priority while protecting interactive desktop
+/// responsiveness, priority fast-lane jobs, RAM/PSI headroom, GPU VRAM, and gaming sessions.
+#[derive(Debug, UsageCli)]
+#[usage(
+    bin = "jobshift",
+    version = env!("CARGO_PKG_VERSION"),
+    arg_required_else_help
 )]
 pub struct Cli {
     /// Path to config.toml (defaults to ~/.config/jobshift/config.toml or $JOBSHIFT_CONFIG)
-    #[arg(long, global = true)]
+    #[usage(long, global, env = "JOBSHIFT_CONFIG")]
     pub config: Option<PathBuf>,
 
-    #[command(subcommand)]
-    pub command: Commands,
+    #[usage(subcommand)]
+    pub command: Option<Commands>,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Subcommands)]
 pub enum Commands {
     /// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
-    #[command(after_long_help = SUBMIT_AFTER_HELP)]
     Submit(SubmitArgs),
 
     /// Show live governor mode, memory/PSI pressure, lane capacity, and hints
-    Status {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Status(StatusArgs),
 
     /// Temporarily override governor mode (low | full | auto)
-    Mode {
-        #[arg(value_enum)]
-        mode: OverrideModeArg,
-        /// Duration such as 30m, 4h, 1d (defaults to config override_default)
-        duration: Option<String>,
-    },
+    Mode(ModeArgs),
 
     /// Receive desktop idle/active signal from hypridle, swayidle, or a session hook
-    Signal {
-        #[arg(value_enum)]
-        state: SignalArg,
-    },
+    Signal(SignalArgs),
 
     /// Set waiting-queue priority order for queued or stashed tasks
-    Priority {
-        /// Numeric priority (higher starts sooner; >= priority_level marks priority in cpu/gpu)
-        level: i32,
-        /// One or more task IDs
-        #[arg(required = true)]
-        ids: Vec<usize>,
-    },
+    Priority(PriorityArgs),
 
     /// Execute a command directly inside the target systemd slice and optional GPU/container gate
     Exec(ExecArgs),
 
     /// Check and start a managed container only if no game is running or holding it
-    MayStart { container: String },
+    #[usage(name = "may-start")]
+    MayStart(MayStartArgs),
 
     /// Inspect live game detection state and held groups/containers/services
-    GameStatus {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    #[usage(name = "game-status")]
+    GameStatus(GameStatusArgs),
 
     /// Run the unified governor + game-guard daemon loop (jobshiftd.service)
+    #[usage(effect = "write")]
     Daemon,
 
     /// Release paused/evicted tasks and restore idle limits (called on daemon stop)
+    #[usage(effect = "destructive")]
     Release,
 
     /// Requeue tasks killed by shutdown/reboot and resume auto-paused groups
-    Recover {
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Recover(RecoverArgs),
 
     /// Manage systemd user units and pueue integration snippets
-    Service {
-        #[command(subcommand)]
-        action: ServiceAction,
-    },
+    Service(ServiceArgs),
 
     /// Manage JobShift configuration
-    Config {
-        #[command(subcommand)]
-        action: ConfigAction,
-    },
+    Config(ConfigArgs),
+
+    /// Print the machine-readable KDL CLI specification (usage.kdl)
+    #[usage(effect = "read")]
+    Spec,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -154,30 +133,32 @@ pub enum SignalArg {
     Active,
 }
 
-#[derive(Debug, Parser)]
+/// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
+#[derive(Debug, Args)]
+#[usage(effect = "write", after_help = SUBMIT_AFTER_HELP)]
 pub struct SubmitArgs {
     /// Shortcut for --class priority (interactive work someone is waiting on, ~<=1h)
-    #[arg(long)]
+    #[usage(long)]
     pub priority: bool,
 
     /// Explicit job class (default: background)
-    #[arg(long, value_enum)]
+    #[usage(long, value_enum)]
     pub class: Option<JobClass>,
 
     /// Waiting-queue order within the group (higher starts sooner)
-    #[arg(long = "order", alias = "priority-level")]
+    #[usage(long = "order", alias = "priority-level", allow_negative_numbers)]
     pub order: Option<i32>,
 
     /// Start only after the given task ID succeeds (repeatable)
-    #[arg(long = "after")]
+    #[usage(long = "after", var)]
     pub after: Vec<usize>,
 
     /// Reserve VRAM and cap PyTorch allocator (e.g. 6G, 11G) for GPU jobs
-    #[arg(long)]
+    #[usage(long)]
     pub vram: Option<String>,
 
     /// Start this Docker container via game-safe lock before the job and stop it on exit
-    #[arg(long)]
+    #[usage(long)]
     pub container: Option<String>,
 
     /// Resource group: gpu, cpu, prio, or default
@@ -187,74 +168,183 @@ pub struct SubmitArgs {
     pub label: String,
 
     /// Command and arguments to execute
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[usage(double_dash = "automatic", var_min = 1)]
     pub command: Vec<String>,
 }
 
-#[derive(Debug, Parser)]
+/// Show live governor mode, memory/PSI pressure, lane capacity, and hints
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct StatusArgs {
+    /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Temporarily override governor mode (low | full | auto)
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct ModeArgs {
+    /// Target mode: low, full, or auto
+    #[usage(value_enum)]
+    pub mode: OverrideModeArg,
+
+    /// Duration such as 30m, 4h, 1d (defaults to config override_default)
+    pub duration: Option<String>,
+}
+
+/// Receive desktop idle/active signal from hypridle, swayidle, or a session hook
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct SignalArgs {
+    /// Input state: idle or active
+    #[usage(value_enum)]
+    pub state: SignalArg,
+}
+
+/// Set waiting-queue priority order for queued or stashed tasks
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct PriorityArgs {
+    /// Numeric priority (higher starts sooner; >= priority_level marks priority in cpu/gpu)
+    #[usage(allow_negative_numbers)]
+    pub level: i32,
+
+    /// One or more task IDs
+    #[usage(var_min = 1)]
+    pub ids: Vec<usize>,
+}
+
+/// Execute a command directly inside the target systemd slice and optional GPU/container gate
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
 pub struct ExecArgs {
     /// Internal pueue shell_command dispatcher mode (takes one shell command string)
-    #[arg(long)]
+    #[usage(long)]
     pub dispatch: bool,
 
     /// Explicit target slice (defaults to batch.slice, or prio.slice with --priority)
-    #[arg(long)]
+    #[usage(long)]
     pub slice: Option<String>,
 
     /// Run in prio.slice (normal CPU weight, outside batch memory cap)
-    #[arg(long)]
+    #[usage(long)]
     pub priority: bool,
 
     /// Wait for free VRAM + desktop reserve and set PYTORCH_ALLOC_CONF
-    #[arg(long)]
+    #[usage(long)]
     pub vram: Option<String>,
 
     /// Coordinate Docker container lifecycle through game-guard lock
-    #[arg(long)]
+    #[usage(long)]
     pub container: Option<String>,
 
     /// Command and arguments
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[usage(double_dash = "automatic", var_min = 1)]
     pub command: Vec<String>,
 }
 
-#[derive(Debug, Subcommand)]
-pub enum ServiceAction {
-    /// Print generated systemd slices, jobshiftd.service, pueued drop-in, and pueue.yml snippet
-    Render {
-        /// Binary path to embed in ExecStart (defaults to %h/.local/bin/jobshift)
-        #[arg(long)]
-        binary: Option<String>,
-    },
-    /// Write systemd user slices and units under ~/.config/systemd/user/
-    Install {
-        /// Binary path to embed in ExecStart (defaults to current executable or %h/.local/bin/jobshift)
-        #[arg(long)]
-        binary: Option<String>,
-        /// Enable and start jobshiftd.service after writing units
-        #[arg(long)]
-        enable: bool,
-        /// Skip systemctl --user daemon-reload
-        #[arg(long)]
-        no_reload: bool,
-    },
-    /// Disable jobshiftd.service and remove generated unit files
-    Uninstall {
-        /// Skip systemctl --user disable/daemon-reload
-        #[arg(long)]
-        no_reload: bool,
-    },
+/// Check and start a managed container only if no game is running or holding it
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct MayStartArgs {
+    /// Docker container name
+    pub container: String,
 }
 
-#[derive(Debug, Subcommand)]
+/// Inspect live game detection state and held groups/containers/services
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct GameStatusArgs {
+    /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Requeue tasks killed by shutdown/reboot and resume auto-paused groups
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct RecoverArgs {
+    /// Preview recovery without modifying tasks or groups
+    #[usage(long)]
+    pub dry_run: bool,
+}
+
+/// Manage systemd user units and pueue integration snippets
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+pub struct ServiceArgs {
+    #[usage(subcommand)]
+    pub action: Option<ServiceAction>,
+}
+
+#[derive(Debug, Subcommands)]
+pub enum ServiceAction {
+    /// Print generated systemd slices, jobshiftd.service, pueued drop-in, and pueue.yml snippet
+    Render(ServiceRenderArgs),
+    /// Write systemd user slices and units under ~/.config/systemd/user/
+    Install(ServiceInstallArgs),
+    /// Disable jobshiftd.service and remove generated unit files
+    Uninstall(ServiceUninstallArgs),
+}
+
+/// Print generated systemd slices, jobshiftd.service, pueued drop-in, and pueue.yml snippet
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct ServiceRenderArgs {
+    /// Binary path to embed in ExecStart (defaults to %h/.local/bin/jobshift)
+    #[usage(long)]
+    pub binary: Option<String>,
+}
+
+/// Write systemd user slices and units under ~/.config/systemd/user/
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct ServiceInstallArgs {
+    /// Binary path to embed in ExecStart (defaults to current executable or %h/.local/bin/jobshift)
+    #[usage(long)]
+    pub binary: Option<String>,
+    /// Enable and start jobshiftd.service after writing units
+    #[usage(long)]
+    pub enable: bool,
+    /// Skip systemctl --user daemon-reload
+    #[usage(long)]
+    pub no_reload: bool,
+}
+
+/// Disable jobshiftd.service and remove generated unit files
+#[derive(Debug, Args)]
+#[usage(effect = "destructive")]
+pub struct ServiceUninstallArgs {
+    /// Skip systemctl --user disable/daemon-reload
+    #[usage(long)]
+    pub no_reload: bool,
+}
+
+/// Manage JobShift configuration
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+pub struct ConfigArgs {
+    #[usage(subcommand)]
+    pub action: Option<ConfigAction>,
+}
+
+#[derive(Debug, Subcommands)]
 pub enum ConfigAction {
     /// Write default config.toml (refuses to overwrite unless --force is passed)
-    Init {
-        #[arg(long)]
-        force: bool,
-    },
+    Init(ConfigInitArgs),
     /// Print effective configuration path
+    #[usage(effect = "read")]
     Path,
+}
+
+/// Write default config.toml (refuses to overwrite unless --force is passed)
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct ConfigInitArgs {
+    /// Overwrite an existing config.toml
+    #[usage(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -289,13 +379,23 @@ pub fn run(cli: Cli) -> Result<()> {
     let backend = PueueCliBackend::new(cfg.backend_timeout_seconds);
     let sys = LinuxSystem;
 
-    match cli.command {
-        Commands::Config { action } => match action {
-            ConfigAction::Path => {
+    let Some(command) = cli.command else {
+        return Err(Error::Usage(
+            "missing subcommand (run `jobshift --help`)".into(),
+        ));
+    };
+
+    match command {
+        Commands::Spec => {
+            print!("{}", Cli::to_kdl());
+            Ok(())
+        }
+        Commands::Config(ConfigArgs { action }) => match action {
+            Some(ConfigAction::Path) => {
                 println!("{}", config_path.display());
                 Ok(())
             }
-            ConfigAction::Init { force } => {
+            Some(ConfigAction::Init(ConfigInitArgs { force })) => {
                 if config_path.exists() && !force {
                     return Err(Error::Usage(format!(
                         "{} already exists (pass --force to overwrite)",
@@ -314,9 +414,10 @@ pub fn run(cli: Cli) -> Result<()> {
                 println!("wrote {}", config_path.display());
                 Ok(())
             }
+            None => Err(Error::Usage("missing config subcommand".into())),
         },
-        Commands::Service { action } => match action {
-            ServiceAction::Render { binary } => {
+        Commands::Service(ServiceArgs { action }) => match action {
+            Some(ServiceAction::Render(ServiceRenderArgs { binary })) => {
                 let bin = binary.unwrap_or_else(|| "%h/.local/bin/jobshift".to_string());
                 for unit in render_systemd_units(&cfg, &bin) {
                     println!("### ~/.config/{}", unit.relative_path);
@@ -327,11 +428,11 @@ pub fn run(cli: Cli) -> Result<()> {
                 print!("{}", render_pueue_shell_snippet(&bin));
                 Ok(())
             }
-            ServiceAction::Install {
+            Some(ServiceAction::Install(ServiceInstallArgs {
                 binary,
                 enable,
                 no_reload,
-            } => {
+            })) => {
                 let bin = binary.unwrap_or_else(|| {
                     std::env::current_exe()
                         .ok()
@@ -354,15 +455,16 @@ pub fn run(cli: Cli) -> Result<()> {
                 print!("{}", render_pueue_shell_snippet(&bin));
                 Ok(())
             }
-            ServiceAction::Uninstall { no_reload } => {
+            Some(ServiceAction::Uninstall(ServiceUninstallArgs { no_reload })) => {
                 let removed = uninstall_services(&cfg, !no_reload)?;
                 for p in &removed {
                     println!("removed {}", p.display());
                 }
                 Ok(())
             }
+            None => Err(Error::Usage("missing service subcommand".into())),
         },
-        Commands::Signal { state } => {
+        Commands::Signal(SignalArgs { state }) => {
             let label = match state {
                 SignalArg::Idle => "idle",
                 SignalArg::Active => "active",
@@ -370,7 +472,7 @@ pub fn run(cli: Cli) -> Result<()> {
             record_input_signal(&paths, label, now_secs())?;
             Ok(())
         }
-        Commands::Mode { mode, duration } => {
+        Commands::Mode(ModeArgs { mode, duration }) => {
             match mode {
                 OverrideModeArg::Auto => clear_mode_override(&paths)?,
                 OverrideModeArg::Low | OverrideModeArg::Full => {
@@ -389,7 +491,7 @@ pub fn run(cli: Cli) -> Result<()> {
             format_status(&status, &mut stdout)?;
             Ok(())
         }
-        Commands::Status { json } => {
+        Commands::Status(StatusArgs { json }) => {
             let status = build_status(&cfg, &paths, &backend, now_secs());
             let mut stdout = std::io::stdout().lock();
             if json {
@@ -399,10 +501,10 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Priority { level, ids } => backend.set_priority(level, &ids),
+        Commands::Priority(PriorityArgs { level, ids }) => backend.set_priority(level, &ids),
         Commands::Submit(args) => handle_submit(&cfg, &backend, args),
         Commands::Exec(args) => handle_exec(&cfg, &paths, &sys, args),
-        Commands::MayStart { container } => {
+        Commands::MayStart(MayStartArgs { container }) => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
             if game::may_start_container(&paths, &sys, &detector, &container)? {
                 println!("{container} running");
@@ -411,7 +513,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::GameStatus { json } => {
+        Commands::GameStatus(GameStatusArgs { json }) => {
             use crate::game::GameDetector;
             let detector = LinuxGameDetector::new(&cfg.game)?;
             let hold = game::GameHoldState::load(&paths, &sys.boot_id());
@@ -440,7 +542,7 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Recover { dry_run } => {
+        Commands::Recover(RecoverArgs { dry_run }) => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
             let res = recover_after_boot(&paths, &backend, &sys, &detector, dry_run)?;
             println!(
@@ -1036,5 +1138,44 @@ mod tests {
             "jobshift exec --vram 6G -- kraken"
         ));
         assert!(!is_priority_dispatch_command("echo hello"));
+    }
+
+    #[test]
+    fn parses_trailing_commands_with_hyphen_flags_and_negative_priority() {
+        use std::ffi::OsStr;
+
+        let argv = [
+            "submit",
+            "--priority",
+            "cpu",
+            "run-tests",
+            "--",
+            "env",
+            "FOO=1",
+            "cargo",
+            "test",
+            "--nocapture",
+        ]
+        .map(OsStr::new);
+        let cli = Cli::parse_from(&argv).unwrap();
+        match cli.command {
+            Some(Commands::Submit(s)) => {
+                assert!(s.priority);
+                assert_eq!(s.group, "cpu");
+                assert_eq!(s.label, "run-tests");
+                assert_eq!(s.command, ["env", "FOO=1", "cargo", "test", "--nocapture"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let prio_argv = ["priority", "-5", "101", "102"].map(OsStr::new);
+        let cli = Cli::parse_from(&prio_argv).unwrap();
+        match cli.command {
+            Some(Commands::Priority(p)) => {
+                assert_eq!(p.level, -5);
+                assert_eq!(p.ids, [101, 102]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

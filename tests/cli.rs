@@ -125,3 +125,18 @@ fn game_status_json_outputs_structured_state() -> Result<(), Box<dyn std::error:
     assert!(parsed.get("matching_jobs").is_some());
     Ok(())
 }
+
+#[test]
+fn spec_command_outputs_valid_usage_kdl() -> Result<(), Box<dyn std::error::Error>> {
+    Command::cargo_bin("jobshift")?
+        .args(["spec"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bin jobshift"))
+        .stdout(predicate::str::contains("cmd submit"))
+        .stdout(predicate::str::contains("cmd status"))
+        .stdout(predicate::str::contains("effect=read"))
+        .stdout(predicate::str::contains("effect=write"))
+        .stdout(predicate::str::contains("effect=destructive"));
+    Ok(())
+}
