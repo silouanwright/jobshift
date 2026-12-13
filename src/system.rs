@@ -2,11 +2,75 @@ use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static SCOPE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SCOPE_CHILD: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal_to_scope_child(sig: libc::c_int) {
+    let pid = ACTIVE_SCOPE_CHILD.load(Ordering::Relaxed);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+fn scope_run_args(unit: &str, slice: &str, program: &str, args: &[String]) -> Vec<String> {
+    let mut out = vec![
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+        format!("--unit={unit}"),
+        format!("--slice={slice}"),
+        "-p".to_string(),
+        "TimeoutStopSec=5s".to_string(),
+        "--".to_string(),
+        program.to_string(),
+    ];
+    out.extend(args.iter().cloned());
+    out
+}
+
+fn exit_code_from_status(status: ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
+
+fn stop_scope(unit: &str, env: &BTreeMap<String, String>) {
+    let scope_unit = if unit.ends_with(".scope") {
+        unit.to_string()
+    } else {
+        format!("{unit}.scope")
+    };
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", &scope_unit])
+        .envs(env)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+struct ScopeGuard<'a> {
+    unit: &'a str,
+    env: &'a BTreeMap<String, String>,
+}
+
+impl Drop for ScopeGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_SCOPE_CHILD.store(0, Ordering::Relaxed);
+        stop_scope(self.unit, self.env);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MemoryMetrics {
@@ -107,9 +171,9 @@ impl LinuxSystem {
         format!("{prefix}-{pid}-{nanos}-{seq}")
     }
 
-    /// Probes whether `systemd-run --user --scope` works for `slice`, then replaces the current
-    /// process via `exec` inside a uniquely named scope (preventing "Unit already loaded" when
-    /// nested inside an existing scope). Falls back to running directly with a stderr warning.
+    /// Probes whether `systemd-run --user --scope` works for `slice`, then runs `program` inside
+    /// a uniquely named scope and stops that scope on exit so detached grandchildren cannot leak
+    /// inside `batch.slice` or `prio.slice`. Falls back to running directly with a stderr warning.
     pub fn exec_in_slice(slice: &str, program: &str, args: &[String]) -> Result<()> {
         use std::os::unix::process::CommandExt;
 
@@ -131,21 +195,38 @@ impl LinuxSystem {
             && out.status.success()
         {
             let unit = Self::unique_scope_unit("jobshift");
-            let err = Command::new("systemd-run")
-                .args([
-                    "--user",
-                    "--scope",
-                    "--quiet",
-                    "--collect",
-                    &format!("--unit={unit}"),
-                    &format!("--slice={slice}"),
-                    "--",
-                    program,
-                ])
-                .args(args)
-                .envs(&env)
-                .exec();
-            return Err(Error::Io(err));
+            let run_args = scope_run_args(&unit, slice, program, args);
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(&run_args).envs(&env);
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+
+            unsafe {
+                libc::signal(
+                    libc::SIGTERM,
+                    forward_signal_to_scope_child as *const () as libc::sighandler_t,
+                );
+                libc::signal(
+                    libc::SIGINT,
+                    forward_signal_to_scope_child as *const () as libc::sighandler_t,
+                );
+            }
+
+            let mut child = cmd.spawn()?;
+            ACTIVE_SCOPE_CHILD.store(child.id() as i32, Ordering::Relaxed);
+            let _guard = ScopeGuard {
+                unit: &unit,
+                env: &env,
+            };
+
+            let status = child.wait()?;
+            drop(_guard);
+            std::process::exit(exit_code_from_status(status));
         }
 
         eprintln!("jobshift: cannot start systemd scope in {slice}; running without one");
@@ -486,6 +567,70 @@ mod tests {
         let a = LinuxSystem::unique_scope_unit("jobshift");
         let b = LinuxSystem::unique_scope_unit("jobshift");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn builds_scope_run_args_with_timeout_and_collect() {
+        let args = scope_run_args(
+            "jobshift-test-1",
+            "batch.slice",
+            "sh",
+            &["-c".to_string(), "echo hi".to_string()],
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit=jobshift-test-1",
+                "--slice=batch.slice",
+                "-p",
+                "TimeoutStopSec=5s",
+                "--",
+                "sh",
+                "-c",
+                "echo hi",
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_scope_reaps_detached_grandchild_when_systemd_available() -> Result<()> {
+        let env = LinuxSystem::user_env();
+        let probe = Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+            .envs(&env)
+            .output();
+        let Ok(out) = probe else { return Ok(()) };
+        if !out.status.success() {
+            return Ok(());
+        }
+
+        let unit = LinuxSystem::unique_scope_unit("jobshift-reaptest");
+        let pid_file = tempfile::NamedTempFile::new()?;
+        let pid_path = pid_file.path().to_string_lossy().into_owned();
+        let script =
+            format!("sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{pid_path}'; exit 0");
+        let run_args = scope_run_args(&unit, "prio.slice", "sh", &["-c".to_string(), script]);
+        let status = Command::new("systemd-run")
+            .args(&run_args)
+            .envs(&env)
+            .status()?;
+        assert_eq!(exit_code_from_status(status), 0);
+
+        let leaked_pid: i32 = fs::read_to_string(pid_file.path())?
+            .trim()
+            .parse()
+            .expect("grandchild pid written");
+        // Grandchild is still alive immediately after main command exited
+        assert_eq!(unsafe { libc::kill(leaked_pid, 0) }, 0);
+
+        // stop_scope tears down the whole cgroup and reaps the leaked grandchild
+        stop_scope(&unit, &env);
+        assert_ne!(unsafe { libc::kill(leaked_pid, 0) }, 0);
+        Ok(())
     }
 
     #[test]
