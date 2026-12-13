@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Desktop-aware Linux job orchestrator over pueue and systemd user slices"
 arch=('x86_64' 'aarch64')
 url="https://github.com/silouanwright/jobshift"
-license=('MIT')
+license=('MIT' 'Apache-2.0')
 depends=('pueue' 'systemd')
 makedepends=('cargo')
 optdepends=(
@@ -38,7 +38,8 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
   install -Dm644 examples/config.toml "$pkgdir/usr/share/doc/$pkgname/config.toml"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   "target/release/$pkgname" completions bash | install -Dm644 /dev/stdin "$pkgdir/usr/share/bash-completion/completions/$pkgname"

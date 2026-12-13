@@ -25,7 +25,7 @@
     <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-101115?style=flat-square&logo=rust&logoColor=f0f3f8" />
     <img alt="Platform: Linux + systemd" src="https://img.shields.io/badge/Linux-systemd%20%2B%20cgroups%20v2-101115?style=flat-square&logo=linux&logoColor=f0f3f8" />
     <img alt="CLI: usage-rs" src="https://img.shields.io/badge/CLI-usage--rs%20(KDL)-101115?style=flat-square&color=d09f4b&labelColor=101115" />
-    <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-101115?style=flat-square&labelColor=101115" />
+    <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-101115?style=flat-square&labelColor=101115" />
   </p>
 </div>
 
@@ -263,10 +263,15 @@ Legacy wrapper shims (`pueue-submit`, `batch-mode`, `gpu-run`, `pueue-priority`,
 
 ---
 
-## Research & Architecture
+## Architecture & Design Notes
 
-- **Prior-art audit & invariants:** [`docs/ai-research/20261212-prior-art/findings.md`](docs/ai-research/20261212-prior-art/findings.md)
+- **Design invariants & prior-art rationale:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ## License
 
-[MIT](LICENSE)
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option. Any contribution intentionally submitted for inclusion in JobShift shall be dual-licensed as above, without any additional terms or conditions.
