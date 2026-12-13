@@ -267,6 +267,10 @@ Legacy wrapper shims (`pueue-submit`, `batch-mode`, `gpu-run`, `pueue-priority`,
 
 - **Design invariants & prior-art rationale:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
+## Contributing
+
+Issues and pull requests are welcome — especially testing, bug reports, and provider improvements for NVIDIA GPUs, GNOME/KDE/Sway/X11, laptops, and multi-GPU workstations. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local test commands and guidelines.
+
 ## License
 
 Dual-licensed under either of:

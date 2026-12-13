@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a bug, regression, or compatibility issue on your Linux setup
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics (`jobshift doctor` / `jobshift status`)
+      description: Paste output from `jobshift doctor` and `jobshift status` (feel free to redact private labels).
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Distro, compositor/DE, GPU (AMD/NVIDIA/CPU-only), pueue version"
+    validations:
+      required: true

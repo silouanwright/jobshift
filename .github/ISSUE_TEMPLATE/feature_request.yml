@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest a new provider, game preset, or workflow improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workstation workflow or hardware setup does this help with?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Sketch the config option, CLI flag, or provider behavior you have in mind.
