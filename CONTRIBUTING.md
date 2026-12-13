@@ -30,6 +30,14 @@ cargo test
 
 If you change CLI flags or subcommands, verify `jobshift spec` and `jobshift submit --help` remain clean and accurate.
 
+## AI-Assisted Contributions
+
+AI-assisted pull requests and issue reports are welcome. The same standard applies to every PR regardless of how it was written:
+
+- **Own the change:** Read and understand the diff before opening a PR.
+- **Verify locally:** Pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, and state clearly what you tested on live hardware versus unit tests.
+- **Stay focused:** Keep PRs scoped to a real bug or concrete improvement rather than broad speculative rewrites.
+
 ## License
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in JobShift shall be dual-licensed under `MIT OR Apache-2.0` (matching [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)), without any additional terms or conditions.
