@@ -251,7 +251,9 @@ pub fn pytorch_alloc_conf(
         return Err(Error::Usage("GPU reported 0 bytes total VRAM".into()));
     }
     let fraction = (need_bytes as f64 / total_bytes as f64).clamp(0.01, 1.0);
-    let mut conf = format!("per_process_memory_fraction:{fraction:.3},expandable_segments:True");
+    // Avoid `expandable_segments:True`: on RDNA 4 (gfx1201) + ROCm 7.1 it can
+    // silently corrupt tensors (e.g. all-zero outputs) after allocator churn.
+    let mut conf = format!("per_process_memory_fraction:{fraction:.3}");
     if let Some(prev) = existing
         && !prev.trim().is_empty()
     {
@@ -338,11 +340,11 @@ mod tests {
         let need = 6 * 1024 * 1024 * 1024_u64;
         assert_eq!(
             pytorch_alloc_conf(need, total, None)?,
-            "per_process_memory_fraction:0.375,expandable_segments:True"
+            "per_process_memory_fraction:0.375"
         );
         assert_eq!(
             pytorch_alloc_conf(need, total, Some("max_split_size_mb:128"))?,
-            "per_process_memory_fraction:0.375,expandable_segments:True,max_split_size_mb:128"
+            "per_process_memory_fraction:0.375,max_split_size_mb:128"
         );
         Ok(())
     }
