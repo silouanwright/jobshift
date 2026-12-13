@@ -97,9 +97,11 @@ impl GroupsConfig {
 pub struct SlicesConfig {
     pub batch: String,
     pub priority: String,
+    pub serve: String,
     pub batch_memory_max: String,
     pub batch_memory_swap_max: String,
     pub priority_memory_high: String,
+    pub serve_memory_high: String,
 }
 
 impl Default for SlicesConfig {
@@ -107,9 +109,11 @@ impl Default for SlicesConfig {
         Self {
             batch: "batch.slice".to_string(),
             priority: "prio.slice".to_string(),
+            serve: "serve.slice".to_string(),
             batch_memory_max: "20G".to_string(),
             batch_memory_swap_max: "14G".to_string(),
             priority_memory_high: "16G".to_string(),
+            serve_memory_high: "8G".to_string(),
         }
     }
 }
@@ -441,6 +445,10 @@ impl StatePaths {
 
     pub fn game_lock(&self) -> PathBuf {
         self.root.join("game-hold.lock")
+    }
+
+    pub fn servers(&self) -> PathBuf {
+        self.root.join("servers.json")
     }
 }
 

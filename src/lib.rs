@@ -9,5 +9,6 @@ pub mod gpu;
 pub mod html;
 pub mod idle;
 pub mod mcp;
+pub mod serve;
 pub mod service;
 pub mod system;

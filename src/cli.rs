@@ -107,6 +107,9 @@ pub enum Commands {
     /// Execute a command directly inside the target systemd slice and optional GPU/container gate
     Exec(ExecArgs),
 
+    /// Start, inspect, or stop managed dev/preview servers in serve.slice with TTL auto-expiry
+    Serve(ServeArgs),
+
     /// Check and start a managed container only if no game is running or holding it
     #[usage(name = "may-start")]
     MayStart(MayStartArgs),
@@ -508,12 +511,97 @@ pub enum McpAction {
     Serve,
 }
 
+/// Start, list, inspect logs, or stop managed dev/preview servers in serve.slice
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+pub struct ServeArgs {
+    #[usage(subcommand)]
+    pub action: Option<ServeAction>,
+}
+
+#[derive(Debug, Subcommands)]
+pub enum ServeAction {
+    /// Start a managed server in serve.slice with automatic TTL expiry (default 4h)
+    Start(ServeStartArgs),
+
+    /// List managed servers with live uptime, TTL remaining, RAM/swap, and URL
+    List(ServeListArgs),
+
+    /// Stop one managed server or all of them
+    Stop(ServeStopArgs),
+
+    /// Show or follow journal logs for a managed server
+    Logs(ServeLogsArgs),
+}
+
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct ServeStartArgs {
+    /// Unique server name (e.g. kirill-preview, gitpress-dev)
+    pub name: String,
+
+    /// URL where the server can be reached (displayed in status and HTML dashboard)
+    #[usage(long)]
+    pub url: Option<String>,
+
+    /// Auto-stop TTL duration (e.g. 30m, 4h, or 0 for persistent; default 4h)
+    #[usage(long)]
+    pub ttl: Option<String>,
+
+    /// Working directory for the server (defaults to current directory)
+    #[usage(long)]
+    pub cwd: Option<PathBuf>,
+
+    /// Command to run after `--`
+    #[usage(double_dash = "required", required = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct ServeListArgs {
+    /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+
+    /// Include recently stopped servers instead of pruning them
+    #[usage(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct ServeStopArgs {
+    /// Server name to stop (omit when passing --all)
+    pub name: Option<String>,
+
+    /// Stop every JobShift-managed server
+    #[usage(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct ServeLogsArgs {
+    /// Server name
+    pub name: String,
+
+    /// Number of log lines to show
+    #[usage(short = 'n', long, default = "50")]
+    pub lines: usize,
+
+    /// Follow logs live
+    #[usage(short = 'f', long)]
+    pub follow: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CombinedStatus {
     pub governor: Option<StatusReport>,
     pub governor_stale_seconds: Option<u64>,
     pub override_active: Option<crate::governor::ModeOverride>,
     pub lanes: Option<LaneSummary>,
+    pub servers: Vec<crate::serve::ServerStatus>,
     pub hints: Vec<String>,
 }
 
@@ -770,6 +858,66 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Exec(args) => handle_exec(&cfg, &paths, &sys, args),
+        Commands::Serve(ServeArgs { action }) => match action {
+            Some(ServeAction::Start(a)) => {
+                let ttl_secs = match a.ttl.as_deref() {
+                    Some("0") | Some("none") | Some("persist") => None,
+                    Some(raw) => Some(parse_duration_secs(raw)?),
+                    None => Some(crate::serve::DEFAULT_TTL_SECS),
+                };
+                let rec = crate::serve::start_server(
+                    &cfg, &paths, &a.name, a.url, ttl_secs, a.cwd, a.command,
+                )?;
+                let ttl_txt = rec
+                    .ttl_secs
+                    .map(crate::serve::format_duration_short)
+                    .unwrap_or_else(|| "persist".to_string());
+                println!(
+                    "started {} ({}, ttl {}{})",
+                    rec.name,
+                    rec.unit,
+                    ttl_txt,
+                    rec.url
+                        .as_deref()
+                        .map(|u| format!(", {u}"))
+                        .unwrap_or_default()
+                );
+                Ok(())
+            }
+            Some(ServeAction::List(a)) => {
+                let list = crate::serve::list_servers(&cfg, &paths, !a.all);
+                let mut stdout = std::io::stdout().lock();
+                if a.json {
+                    writeln!(stdout, "{}", serde_json::to_string_pretty(&list)?)?;
+                } else {
+                    crate::serve::format_server_table(&list, &mut stdout)?;
+                }
+                Ok(())
+            }
+            Some(ServeAction::Stop(a)) => {
+                if a.all {
+                    let stopped = crate::serve::stop_all_servers(&paths)?;
+                    if stopped.is_empty() {
+                        println!("no managed servers to stop");
+                    } else {
+                        println!("stopped {}", stopped.join(", "));
+                    }
+                    Ok(())
+                } else if let Some(name) = a.name {
+                    crate::serve::stop_server(&paths, &name)?;
+                    println!("stopped {name}");
+                    Ok(())
+                } else {
+                    Err(Error::Usage(
+                        "serve stop requires a server name or --all".into(),
+                    ))
+                }
+            }
+            Some(ServeAction::Logs(a)) => crate::serve::server_logs(&a.name, a.lines, a.follow),
+            None => Err(Error::Usage(
+                "missing serve subcommand (try `jobshift serve --help`)".into(),
+            )),
+        },
         Commands::MayStart(MayStartArgs { container }) => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
             if game::may_start_container(&paths, &sys, &detector, &container)? {
@@ -1256,11 +1404,14 @@ pub fn build_status<B: QueueBackend>(
         ));
     }
 
+    let servers = crate::serve::list_servers(cfg, paths, true);
+
     CombinedStatus {
         governor,
         governor_stale_seconds,
         override_active,
         lanes,
+        servers,
         hints,
     }
 }
@@ -1414,6 +1565,34 @@ pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
             l.gpu_active,
             l.gpu_slots,
             l.gpu_queued
+        )?;
+    }
+
+    if !status.servers.is_empty() {
+        let parts: Vec<String> = status
+            .servers
+            .iter()
+            .map(|s| {
+                let mem = if s.swap_mb >= 1.0 {
+                    format!("{:.0}M+{:.0}M", s.memory_mb, s.swap_mb)
+                } else {
+                    format!("{:.0}M", s.memory_mb)
+                };
+                let ttl = s
+                    .ttl_remaining_secs
+                    .map(|r| format!("{} left", crate::serve::format_duration_short(r)))
+                    .unwrap_or_else(|| "persist".to_string());
+                match s.url.as_deref() {
+                    Some(u) => format!("{} ({u}, {mem}, {ttl})", s.name),
+                    None => format!("{} ({mem}, {ttl})", s.name),
+                }
+            })
+            .collect();
+        writeln!(
+            w,
+            "servers: {} active — {}",
+            status.servers.len(),
+            parts.join(" | ")
         )?;
     }
 

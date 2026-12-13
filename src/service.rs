@@ -31,6 +31,11 @@ pub fn render_systemd_units(cfg: &Config, binary_path: &str) -> Vec<RenderedUnit
         cfg.prio_cpu_weight.normal, cfg.slices.priority_memory_high
     );
 
+    let serve_slice = format!(
+        "[Unit]\nDescription=JobShift managed dev/preview servers: isolated from batch.slice with TTL auto-expiry\n\n[Slice]\nCPUWeight={}\nMemoryHigh={}\n",
+        cfg.prio_cpu_weight.normal, cfg.slices.serve_memory_high
+    );
+
     let pueued_dropin = format!(
         "# Keep pueued outside {} so task memory ceilings cannot throttle the queue daemon.\n[Service]\nMemoryMin=64M\nExecStartPost=-/bin/sh -c 'sleep 1; pueue group add {} -p {}; pueue group add {} -p {}; pueue group add {} -p {}; pueue parallel {} -g {}; pueue parallel {} -g {}; pueue parallel {} -g {}; pueue parallel {} -g {}'\nExecStart=\nExecStart=/usr/bin/pueued\n",
         cfg.slices.batch,
@@ -62,6 +67,10 @@ pub fn render_systemd_units(cfg: &Config, binary_path: &str) -> Vec<RenderedUnit
         RenderedUnit {
             relative_path: format!("systemd/user/{}", cfg.slices.priority),
             content: prio_slice,
+        },
+        RenderedUnit {
+            relative_path: format!("systemd/user/{}", cfg.slices.serve),
+            content: serve_slice,
         },
         RenderedUnit {
             relative_path: "systemd/user/pueued.service.d/jobshift.conf".to_string(),
@@ -181,12 +190,14 @@ mod tests {
     #[test]
     fn renders_all_expected_systemd_units() {
         let units = render_systemd_units(&Config::default(), "/usr/local/bin/jobshift");
-        assert_eq!(units.len(), 4);
+        assert_eq!(units.len(), 5);
         assert!(units[0].content.contains("CPUWeight=idle"));
         assert!(units[1].content.contains("MemoryHigh=16G"));
-        assert!(units[2].content.contains("MemoryMin=64M"));
+        assert_eq!(units[2].relative_path, "systemd/user/serve.slice");
+        assert!(units[2].content.contains("MemoryHigh=8G"));
+        assert!(units[3].content.contains("MemoryMin=64M"));
         assert!(
-            units[3]
+            units[4]
                 .content
                 .contains("ExecStart=/usr/local/bin/jobshift daemon")
         );
@@ -197,12 +208,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::default();
         let written = install_units_to_dir(&cfg, "/usr/local/bin/jobshift", dir.path())?;
-        assert_eq!(written.len(), 4);
+        assert_eq!(written.len(), 5);
         for p in &written {
             assert!(p.exists());
         }
         let removed = uninstall_units_from_dir(&cfg, dir.path())?;
-        assert_eq!(removed.len(), 4);
+        assert_eq!(removed.len(), 5);
         for p in &written {
             assert!(!p.exists());
         }

@@ -53,6 +53,7 @@ fn service_render_outputs_slices_and_pueue_snippet() -> Result<(), Box<dyn std::
         .success()
         .stdout(predicate::str::contains("systemd/user/batch.slice"))
         .stdout(predicate::str::contains("systemd/user/prio.slice"))
+        .stdout(predicate::str::contains("systemd/user/serve.slice"))
         .stdout(predicate::str::contains("MemoryMin=64M"))
         .stdout(predicate::str::contains("jobshiftd.service"))
         .stdout(predicate::str::contains("shell_command:"));
@@ -258,5 +259,41 @@ fn status_html_format_outputs_self_contained_page() -> Result<(), Box<dyn std::e
     assert!(html.contains("Lane capacity"));
     assert!(html.contains("Running Now"));
     assert!(!html.contains("<script"));
+    Ok(())
+}
+
+#[test]
+fn serve_help_and_list_json_work_without_running_servers() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "backend_timeout_seconds = 1\n")?;
+
+    Command::cargo_bin("jobshift")?
+        .args(["serve", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("start"))
+        .stdout(predicate::str::contains("list"))
+        .stdout(predicate::str::contains("stop"))
+        .stdout(predicate::str::contains("logs"));
+
+    let output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "serve",
+            "list",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output)?;
+    assert!(parsed.is_array());
     Ok(())
 }

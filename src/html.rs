@@ -30,6 +30,7 @@ pub struct HtmlRenderInput {
     pub detected_game: Option<String>,
     pub game_hold_active: bool,
     pub progress_notes: HashMap<usize, String>,
+    pub servers: Vec<crate::serve::ServerStatus>,
 }
 
 pub fn build_html_status<B: QueueBackend>(
@@ -66,6 +67,8 @@ pub fn build_html_status<B: QueueBackend>(
         }
     }
 
+    let servers = crate::serve::list_servers(cfg, paths, true);
+
     let input = HtmlRenderInput {
         title: cfg
             .status_hook
@@ -84,6 +87,7 @@ pub fn build_html_status<B: QueueBackend>(
         detected_game,
         game_hold_active: hold.is_active(),
         progress_notes,
+        servers,
     };
 
     render_status_html(cfg, &input)
@@ -599,6 +603,71 @@ pub fn render_status_html(cfg: &Config, input: &HtmlRenderInput) -> String {
 "#,
                 escape_html(&bump_note),
                 escape_html(&state_pill)
+            );
+        }
+        out.push_str("        </div>\n      </section>\n");
+    }
+
+    // Managed Dev/Preview Servers (serve.slice)
+    if !input.servers.is_empty() {
+        let _ = write!(
+            out,
+            r#"      <section class="card" aria-labelledby="servers-title">
+        <div class="sec-head">
+          <div class="sec-title-wrap">
+            <span class="dot tone-info"></span>
+            <h2 id="servers-title" class="sec-title">Managed Servers ({})</h2>
+          </div>
+          <span class="sec-count tabular">{} active</span>
+        </div>
+        <div class="rows">
+"#,
+            escape_html(&cfg.slices.serve),
+            input.servers.len()
+        );
+        for s in &input.servers {
+            let mem = if s.swap_mb >= 1.0 {
+                format!("{:.0} MB RAM + {:.0} MB swap", s.memory_mb, s.swap_mb)
+            } else {
+                format!("{:.0} MB RAM", s.memory_mb)
+            };
+            let up = crate::serve::format_duration_short(s.uptime_secs);
+            let ttl = match s.ttl_remaining_secs {
+                Some(rem) => format!("{} left", crate::serve::format_duration_short(rem)),
+                None => "persistent".to_string(),
+            };
+            let url_html = match s.url.as_deref() {
+                Some(u) if u.starts_with("http://") || u.starts_with("https://") => format!(
+                    r#"<a class="tcmd mono" href="{0}" target="_blank" rel="noopener noreferrer">{0}</a>"#,
+                    escape_html(u)
+                ),
+                Some(u) => format!(r#"<span class="tcmd mono">{}</span>"#, escape_html(u)),
+                None => format!(
+                    r#"<span class="tcmd mono">{}</span>"#,
+                    escape_html(&s.cwd.display().to_string())
+                ),
+            };
+            let _ = write!(
+                out,
+                r#"          <div class="row">
+            <div class="row-main">
+              <div class="row-top">
+                <span class="pill pill-info">serve</span>
+                <span class="tname">{}</span>
+              </div>
+              {}
+            </div>
+            <div class="row-meta">
+              <span class="pill pill-muted tabular">{}</span>
+              <span class="pill pill-muted tabular">up {} · {}</span>
+            </div>
+          </div>
+"#,
+                escape_html(&s.name),
+                url_html,
+                escape_html(&mem),
+                escape_html(&up),
+                escape_html(&ttl),
             );
         }
         out.push_str("        </div>\n      </section>\n");
@@ -1922,6 +1991,7 @@ mod tests {
             detected_game: None,
             game_hold_active: false,
             progress_notes: HashMap::from([(943, "312/488 pages".into())]),
+            servers: Vec::new(),
         };
 
         let html = render_status_html(&cfg, &input);
@@ -1963,6 +2033,7 @@ mod tests {
             detected_game: None,
             game_hold_active: false,
             progress_notes: HashMap::new(),
+            servers: Vec::new(),
         };
 
         let html = render_status_html(&cfg, &input);
