@@ -231,3 +231,32 @@ fn mcp_serve_responds_to_initialize_and_tools_list() -> Result<(), Box<dyn std::
     assert!(stdout.contains("jobshift_status"));
     Ok(())
 }
+
+#[test]
+fn status_html_format_outputs_self_contained_page() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "backend_timeout_seconds = 1\n")?;
+    let output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "status",
+            "--format",
+            "html",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let html = String::from_utf8(output)?;
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("color-scheme"));
+    assert!(html.contains("Lane capacity"));
+    assert!(html.contains("Running Now"));
+    assert!(!html.contains("<script"));
+    Ok(())
+}

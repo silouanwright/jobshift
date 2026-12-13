@@ -100,11 +100,15 @@ gpu = "requeue"
 cpu = "requeue"
 
 [status_hook]
-interval_seconds = 60
+interval_seconds = 30
 # standard | homepage (flat JSON for gethomepage.dev customapi widget)
 format = "standard"
 # Optional path to export JSON status periodically
 # export_json_path = "/path/to/homepage/status/jobshift.json"
+# Optional path to export a self-contained, zero-JS HTML status page periodically
+# export_html_path = "/path/to/homepage/status/jobs.html"
+html_refresh_seconds = 30
+# html_title = "JobShift"
 # Optional command run periodically (e.g. to refresh a custom dashboard)
 # command = "/home/user/.local/bin/my-dashboard-refresh"
 

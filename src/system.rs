@@ -275,14 +275,37 @@ pub fn read_mem_available_gb(path: &Path) -> f64 {
 }
 
 pub fn parse_mem_available_gb(meminfo: &str) -> f64 {
+    parse_meminfo_field_gb(meminfo, "MemAvailable:")
+}
+
+pub fn read_mem_total_gb(path: &Path) -> f64 {
+    let Ok(text) = fs::read_to_string(path) else {
+        return 0.0;
+    };
+    parse_meminfo_field_gb(&text, "MemTotal:")
+}
+
+fn parse_meminfo_field_gb(meminfo: &str, prefix: &str) -> f64 {
     meminfo
         .lines()
         .find_map(|line| {
-            let rest = line.strip_prefix("MemAvailable:")?;
+            let rest = line.strip_prefix(prefix)?;
             let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
             Some(kb / 1_048_576.0)
         })
         .unwrap_or(0.0)
+}
+
+pub fn read_hostname() -> String {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let name = raw.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string())
 }
 
 pub fn read_cgroup_memory_gb(path: &Path) -> f64 {

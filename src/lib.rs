@@ -6,6 +6,7 @@ pub mod error;
 pub mod game;
 pub mod governor;
 pub mod gpu;
+pub mod html;
 pub mod idle;
 pub mod mcp;
 pub mod service;

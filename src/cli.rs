@@ -164,6 +164,7 @@ pub enum StatusFormatArg {
     Text,
     Json,
     Homepage,
+    Html,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -317,7 +318,7 @@ pub struct StatusArgs {
     #[usage(long)]
     pub json: bool,
 
-    /// Output format: text, json, or homepage (flat JSON for gethomepage.dev customapi widget)
+    /// Output format: text, json, homepage (flat JSON for gethomepage.dev), or html (self-contained status page)
     #[usage(long, value_enum)]
     pub format: Option<StatusFormatArg>,
 }
@@ -703,6 +704,10 @@ pub fn run(cli: Cli) -> Result<()> {
                 StatusFormatArg::Homepage => {
                     let hp = build_homepage_status(&cfg, &paths, &backend, now);
                     writeln!(stdout, "{}", serde_json::to_string_pretty(&hp)?)?;
+                }
+                StatusFormatArg::Html => {
+                    let page = crate::html::build_html_status(&cfg, &paths, &backend, now);
+                    stdout.write_all(page.as_bytes())?;
                 }
             }
             Ok(())
@@ -1564,7 +1569,8 @@ fn run_status_hook_if_due<B: QueueBackend>(
     now: u64,
     last_run: &mut u64,
 ) {
-    if hook.export_json_path.is_none() && hook.command.is_none() {
+    if hook.export_json_path.is_none() && hook.export_html_path.is_none() && hook.command.is_none()
+    {
         return;
     }
     if now.saturating_sub(*last_run) < hook.interval_seconds.max(5) {
@@ -1584,6 +1590,12 @@ fn run_status_hook_if_due<B: QueueBackend>(
         };
         if let Err(e) = res {
             eprintln!("jobshiftd: status hook json export failed: {e}");
+        }
+    }
+    if let Some(ref dest) = hook.export_html_path {
+        let page = crate::html::build_html_status(cfg, paths, backend, now);
+        if let Err(e) = crate::config::write_text_atomic(dest, &page) {
+            eprintln!("jobshiftd: status hook html export failed: {e}");
         }
     }
     if let Some(ref cmd) = hook.command {

@@ -210,17 +210,19 @@ hint: 1 background tasks are Paused by the governor and resume automatically; do
 
 ---
 
-## Homepage Dashboard Integration
+## Dashboard & Built-In HTML Status Page
 
-JobShift exports flat JSON built for the [`customapi` widget](https://gethomepage.dev/widgets/services/customapi/) in [Homepage (`gethomepage.dev`)](https://gethomepage.dev/):
+JobShift ships both a **self-contained, zero-JS HTML status page** (light/dark, auto-refreshing, showing live governor mode, slot-pip capacity bars, priority preemption, SIGSTOP-paused vs. memory-evicted tasks, and 24h vs. historical failures) and flat JSON for the [`customapi` widget](https://gethomepage.dev/widgets/services/customapi/) in [Homepage (`gethomepage.dev`)](https://gethomepage.dev/):
 
-1. Enable periodic JSON export in `~/.config/jobshift/config.toml` (pointed at a static path your web server or Homepage serves):
+1. Enable periodic HTML and/or JSON export in `~/.config/jobshift/config.toml` (pointed at a static path your web server or Homepage serves):
 
 ```toml
 [status_hook]
 interval_seconds = 30
 format = "homepage"
 export_json_path = "/srv/homepage/status/jobshift.json"
+export_html_path = "/srv/homepage/status/jobs.html"
+html_refresh_seconds = 30
 ```
 
 2. Add a tile to Homepage's `services.yaml`:
@@ -244,7 +246,7 @@ export_json_path = "/srv/homepage/status/jobshift.json"
           label: Game
 ```
 
-You can also inspect the exact JSON payload on demand with `jobshift status --format homepage`.
+You can also render either output on demand with `jobshift status --format html` or `jobshift status --format homepage`.
 
 ---
 
@@ -257,7 +259,7 @@ Everything lives in `~/.config/jobshift/config.toml` (see [`examples/config.toml
 - **`[thermal]` & `[power]`**: `throttle_above_c = 88.0`, `resume_below_c = 80.0`, `throttle_on_battery = true`, `battery_slots = 1`.
 - **`[game]`**: `presets = ["gamemode", "steam", "gamescope", "umu"]`, custom `games = [...]`, launcher `ignore_games = [...]`, `stop_containers`, `stop_services`, and per-group `requeue` or `stop` actions.
 - **`[slots]`, `[memory_high]`, `[memory]`, `[evict]`**: tune slot limits, `batch.slice` ceilings, and PSI/RAM eviction thresholds for your RAM and core count.
-- **`[status_hook]`**: periodic JSON export (`format = "standard" | "homepage"`) or shell command for dashboards.
+- **`[status_hook]`**: periodic self-contained HTML status page (`export_html_path`), JSON export (`format = "standard" | "homepage"`), or shell command for dashboards.
 
 Legacy wrapper shims (`pueue-submit`, `batch-mode`, `gpu-run`, `pueue-priority`, `prio-run`, `batch-run`, `game-guard`) are included in [`shims/`](shims/) for drop-in migration of existing scripts. An Arch Linux AUR packaging template lives in [`packaging/PKGBUILD`](packaging/PKGBUILD).
 

@@ -1215,6 +1215,8 @@ mod tests {
             priority: prio,
             deps: Vec::new(),
             label: format!("job-{id}"),
+            command: String::new(),
+            enqueue_at: None,
             result: None,
         }
     }
@@ -1389,6 +1391,8 @@ mod tests {
                     priority: 0,
                     deps: Vec::new(),
                     label: "ocr-1".into(),
+                    command: String::new(),
+                    enqueue_at: None,
                     result: Some(TaskResult::Killed),
                 },
                 Task {
@@ -1400,6 +1404,8 @@ mod tests {
                     priority: 0,
                     deps: Vec::new(),
                     label: "tts-1".into(),
+                    command: String::new(),
+                    enqueue_at: None,
                     result: Some(TaskResult::Killed),
                 },
             ],

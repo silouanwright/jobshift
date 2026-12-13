@@ -35,6 +35,10 @@ pub struct Task {
     pub priority: i32,
     pub deps: Vec<usize>,
     pub label: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub enqueue_at: Option<String>,
     pub result: Option<TaskResult>,
 }
 
@@ -352,6 +356,12 @@ pub fn parse_pueue_snapshot(raw: &str) -> Result<QueueSnapshot> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let command = v
+                .get("command")
+                .or_else(|| v.get("original_command"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let deps = v
                 .get("dependencies")
                 .and_then(Value::as_array)
@@ -361,7 +371,7 @@ pub fn parse_pueue_snapshot(raw: &str) -> Result<QueueSnapshot> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let (state, start, end, result) = parse_task_status(v.get("status"));
+            let (state, start, end, enqueue_at, result) = parse_task_status(v.get("status"));
             tasks.push(Task {
                 id,
                 group,
@@ -371,6 +381,8 @@ pub fn parse_pueue_snapshot(raw: &str) -> Result<QueueSnapshot> {
                 priority,
                 deps,
                 label,
+                command,
+                enqueue_at,
                 result,
             });
         }
@@ -406,13 +418,14 @@ fn parse_task_status(
     TaskState,
     Option<String>,
     Option<String>,
+    Option<String>,
     Option<TaskResult>,
 ) {
     let Some(val) = status else {
-        return (TaskState::Queued, None, None, None);
+        return (TaskState::Queued, None, None, None, None);
     };
     if let Some(s) = val.as_str() {
-        return (str_to_state(s), None, None, None);
+        return (str_to_state(s), None, None, None, None);
     }
     if let Some(obj) = val.as_object()
         && let Some((key, inner)) = obj.iter().next()
@@ -426,14 +439,18 @@ fn parse_task_status(
             .get("end")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let enqueue_at = inner
+            .get("enqueue_at")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         let result = if state == TaskState::Done {
             inner.get("result").map(parse_task_result)
         } else {
             None
         };
-        return (state, start, end, result);
+        return (state, start, end, enqueue_at, result);
     }
-    (TaskState::Queued, None, None, None)
+    (TaskState::Queued, None, None, None, None)
 }
 
 fn str_to_state(name: &str) -> TaskState {

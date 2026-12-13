@@ -375,6 +375,9 @@ pub struct StatusHookConfig {
     pub interval_seconds: u64,
     pub format: StatusExportFormat,
     pub export_json_path: Option<PathBuf>,
+    pub export_html_path: Option<PathBuf>,
+    pub html_refresh_seconds: u64,
+    pub html_title: Option<String>,
     pub command: Option<String>,
 }
 
@@ -384,6 +387,9 @@ impl Default for StatusHookConfig {
             interval_seconds: 60,
             format: StatusExportFormat::Standard,
             export_json_path: None,
+            export_html_path: None,
+            html_refresh_seconds: 30,
+            html_title: None,
             command: None,
         }
     }
@@ -474,7 +480,7 @@ impl Config {
     }
 }
 
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub fn write_text_atomic(path: &Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| Error::WriteFile {
             path: parent.to_path_buf(),
@@ -482,7 +488,6 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         })?;
     }
     let tmp = path.with_extension("tmp");
-    let body = serde_json::to_string_pretty(value)?;
     fs::write(&tmp, body).map_err(|source| Error::WriteFile {
         path: tmp.clone(),
         source,
@@ -491,6 +496,11 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let body = serde_json::to_string_pretty(value)?;
+    write_text_atomic(path, &body)
 }
 
 pub fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
