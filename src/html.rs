@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const RECENT_FAILURE_WINDOW_SECS: i64 = 24 * 3600;
+pub(crate) const RECENT_FAILURE_WINDOW_SECS: i64 = 24 * 3600;
 const MAX_INLINE_QUEUED: usize = 15;
 const MAX_INLINE_RECENT_FAILED: usize = 8;
 const MAX_DRAWER_ITEMS: usize = 30;
@@ -1597,7 +1597,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn is_within_window(iso: Option<&str>, now_secs: i64, window_secs: i64) -> bool {
+pub(crate) fn is_within_window(iso: Option<&str>, now_secs: i64, window_secs: i64) -> bool {
     let Some(raw) = iso else {
         return false;
     };
@@ -1607,7 +1607,7 @@ fn is_within_window(iso: Option<&str>, now_secs: i64, window_secs: i64) -> bool 
     now_secs.saturating_sub(dt.timestamp()) <= window_secs
 }
 
-fn format_elapsed(start_iso: Option<&str>, now_secs: i64) -> Option<String> {
+pub(crate) fn format_elapsed(start_iso: Option<&str>, now_secs: i64) -> Option<String> {
     let dt = DateTime::parse_from_rfc3339(start_iso?).ok()?;
     let secs = (now_secs - dt.timestamp()).max(0);
     Some(format_duration_compact(secs))
@@ -1628,7 +1628,7 @@ fn format_age_short(iso: Option<&str>, now_secs: i64) -> String {
     }
 }
 
-fn format_duration_compact(secs: i64) -> String {
+pub(crate) fn format_duration_compact(secs: i64) -> String {
     if secs >= 86_400 {
         format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3600)
     } else if secs >= 3600 {

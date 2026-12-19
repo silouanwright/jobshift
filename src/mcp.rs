@@ -134,7 +134,7 @@ fn tool_definitions() -> Value {
                 "required": ["group", "label", "command"],
                 "properties": {
                     "group": { "type": "string", "description": "Resource group: gpu, cpu, prio, or default" },
-                    "label": { "type": "string", "description": "Stable deduplication label" },
+                    "label": { "type": "string", "description": "Stable deduplication label (deduplicates active tasks only; finished/failed labels can be reused)" },
                     "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "priority": { "type": "boolean", "description": "Route to dedicated priority fast lane" },
                     "order": { "type": "integer", "description": "Waiting-queue order within group" },

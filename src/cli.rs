@@ -40,6 +40,7 @@ LANE DECISION TABLE (choose before submitting):
 RULES:
   - Never bypass jobshift just because the background queue is long: use --priority when waiting.
   - Pick GROUP by scarcest resource: anything touching the GPU goes in 'gpu', even if mostly CPU.
+  - Labels deduplicate only active (queued/running/paused/stashed) tasks; after a task finishes or fails, reuse the same label.
   - Background and GPU jobs must resume cleanly from disk (games, memory pressure, or priority GPU jobs may kill and requeue them).
 
 EXAMPLES:
@@ -196,7 +197,7 @@ pub struct ListArgs {
     #[usage(short = 'g', long)]
     pub group: Option<String>,
 
-    /// Filter by task state (default: active)
+    /// Filter by task state (default: active = running/paused/queued/stashed + failed in last 24h)
     #[usage(short = 's', long, value_enum)]
     pub state: Option<ListStateArg>,
 
@@ -305,7 +306,7 @@ pub struct SubmitArgs {
     /// Resource group: gpu, cpu, prio, or default
     pub group: String,
 
-    /// Stable deduplication label (e.g. ocr-PG002, run-tests)
+    /// Stable deduplication label (deduplicates active tasks only; finished/failed labels can be reused)
     pub label: String,
 
     /// Command and arguments to execute
@@ -658,7 +659,9 @@ pub fn run(cli: Cli) -> Result<()> {
 
     match command {
         Commands::Spec => {
-            print!("{}", Cli::to_kdl());
+            let mut stdout = std::io::stdout().lock();
+            write!(stdout, "{}", Cli::to_kdl())?;
+            stdout.flush()?;
             Ok(())
         }
         Commands::Mcp(McpArgs { action }) => match action {
@@ -673,7 +676,8 @@ pub fn run(cli: Cli) -> Result<()> {
         },
         Commands::Config(ConfigArgs { action }) => match action {
             Some(ConfigAction::Path) => {
-                println!("{}", config_path.display());
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{}", config_path.display())?;
                 Ok(())
             }
             Some(ConfigAction::Init(ConfigInitArgs { force })) => {
@@ -692,7 +696,8 @@ pub fn run(cli: Cli) -> Result<()> {
                         source,
                     }
                 })?;
-                println!("wrote {}", config_path.display());
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "wrote {}", config_path.display())?;
                 Ok(())
             }
             None => Err(Error::Usage("missing config subcommand".into())),
@@ -700,13 +705,15 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Service(ServiceArgs { action }) => match action {
             Some(ServiceAction::Render(ServiceRenderArgs { binary })) => {
                 let bin = binary.unwrap_or_else(|| "%h/.local/bin/jobshift".to_string());
+                let mut stdout = std::io::stdout().lock();
                 for unit in render_systemd_units(&cfg, &bin) {
-                    println!("### ~/.config/{}", unit.relative_path);
-                    print!("{}", unit.content);
-                    println!();
+                    writeln!(stdout, "### ~/.config/{}", unit.relative_path)?;
+                    write!(stdout, "{}", unit.content)?;
+                    writeln!(stdout)?;
                 }
-                println!("### ~/.config/pueue/pueue.yml (daemon section)");
-                print!("{}", render_pueue_shell_snippet(&bin));
+                writeln!(stdout, "### ~/.config/pueue/pueue.yml (daemon section)")?;
+                write!(stdout, "{}", render_pueue_shell_snippet(&bin))?;
+                stdout.flush()?;
                 Ok(())
             }
             Some(ServiceAction::Install(ServiceInstallArgs {
@@ -721,25 +728,29 @@ pub fn run(cli: Cli) -> Result<()> {
                         .unwrap_or_else(|| "%h/.local/bin/jobshift".to_string())
                 });
                 let report = install_services(&cfg, &bin, enable, !no_reload)?;
+                let mut stdout = std::io::stdout().lock();
                 for p in &report.written_units {
-                    println!("installed {}", p.display());
+                    writeln!(stdout, "installed {}", p.display())?;
                 }
                 if report.daemon_reloaded {
-                    println!("reloaded systemd user daemon");
+                    writeln!(stdout, "reloaded systemd user daemon")?;
                 }
                 if report.service_enabled {
-                    println!("enabled and started jobshiftd.service");
+                    writeln!(stdout, "enabled and started jobshiftd.service")?;
                 }
-                println!(
+                writeln!(
+                    stdout,
                     "\nAdd this to ~/.config/pueue/pueue.yml under `daemon:` (if not already set):"
-                );
-                print!("{}", render_pueue_shell_snippet(&bin));
+                )?;
+                write!(stdout, "{}", render_pueue_shell_snippet(&bin))?;
+                stdout.flush()?;
                 Ok(())
             }
             Some(ServiceAction::Uninstall(ServiceUninstallArgs { no_reload })) => {
                 let removed = uninstall_services(&cfg, !no_reload)?;
+                let mut stdout = std::io::stdout().lock();
                 for p in &removed {
-                    println!("removed {}", p.display());
+                    writeln!(stdout, "removed {}", p.display())?;
                 }
                 Ok(())
             }
@@ -808,32 +819,44 @@ pub fn run(cli: Cli) -> Result<()> {
                 backend.follow_log(args.id)
             } else {
                 let text = backend.task_log(args.id, args.lines)?;
-                print!("{text}");
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(text.as_bytes())?;
+                stdout.flush()?;
                 Ok(())
             }
         }
         Commands::Cancel(args) => {
             backend.kill_tasks(&args.ids)?;
-            println!("cancelled {:?}", args.ids);
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "cancelled {:?}", args.ids)?;
             Ok(())
         }
         Commands::Retry(args) => {
             backend.restart_in_place(&args.ids, false)?;
-            println!("restarted {:?}", args.ids);
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "restarted {:?}", args.ids)?;
             Ok(())
         }
         Commands::Watch(args) => {
             let secs = args.interval.unwrap_or(3).max(1);
             loop {
-                print!("\x1b[2J\x1b[H");
                 let now = now_secs();
                 let status = build_status(&cfg, &paths, &backend, now);
                 let mut stdout = std::io::stdout().lock();
+                write!(stdout, "\x1b[2J\x1b[H")?;
                 format_status(&status, &mut stdout)?;
                 writeln!(stdout)?;
                 if let Ok(snap) = backend.snapshot() {
-                    let rows = filter_tasks(&snap, None, ListStateArg::Active, 25);
-                    format_task_table(&rows, &mut stdout)?;
+                    let (rows, total) = filter_tasks_at(&snap, None, ListStateArg::Active, 25, now);
+                    format_task_table_at(&rows, now, &mut stdout)?;
+                    if total > rows.len() {
+                        writeln!(
+                            stdout,
+                            "\nshowing {} of {} matching tasks",
+                            rows.len(),
+                            total
+                        )?;
+                    }
                 }
                 stdout.flush()?;
                 drop(stdout);
@@ -854,7 +877,9 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Completions(CompletionsArgs { shell }) => {
-            print!("{}", generate_completions(shell));
+            let mut stdout = std::io::stdout().lock();
+            write!(stdout, "{}", generate_completions(shell))?;
+            stdout.flush()?;
             Ok(())
         }
         Commands::Exec(args) => handle_exec(&cfg, &paths, &sys, args),
@@ -872,7 +897,9 @@ pub fn run(cli: Cli) -> Result<()> {
                     .ttl_secs
                     .map(crate::serve::format_duration_short)
                     .unwrap_or_else(|| "persist".to_string());
-                println!(
+                let mut stdout = std::io::stdout().lock();
+                writeln!(
+                    stdout,
                     "started {} ({}, ttl {}{})",
                     rec.name,
                     rec.unit,
@@ -881,7 +908,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         .as_deref()
                         .map(|u| format!(", {u}"))
                         .unwrap_or_default()
-                );
+                )?;
                 Ok(())
             }
             Some(ServeAction::List(a)) => {
@@ -895,17 +922,18 @@ pub fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
             Some(ServeAction::Stop(a)) => {
+                let mut stdout = std::io::stdout().lock();
                 if a.all {
                     let stopped = crate::serve::stop_all_servers(&paths)?;
                     if stopped.is_empty() {
-                        println!("no managed servers to stop");
+                        writeln!(stdout, "no managed servers to stop")?;
                     } else {
-                        println!("stopped {}", stopped.join(", "));
+                        writeln!(stdout, "stopped {}", stopped.join(", "))?;
                     }
                     Ok(())
                 } else if let Some(name) = a.name {
                     crate::serve::stop_server(&paths, &name)?;
-                    println!("stopped {name}");
+                    writeln!(stdout, "stopped {name}")?;
                     Ok(())
                 } else {
                     Err(Error::Usage(
@@ -921,7 +949,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::MayStart(MayStartArgs { container }) => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
             if game::may_start_container(&paths, &sys, &detector, &container)? {
-                println!("{container} running");
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{container} running")?;
                 Ok(())
             } else {
                 std::process::exit(1);
@@ -933,25 +962,30 @@ pub fn run(cli: Cli) -> Result<()> {
             let hold = game::GameHoldState::load(&paths, &sys.boot_id());
             let detected = detector.detect_game();
             let matching_jobs = detector.matching_unmanaged_job_pids();
+            let mut stdout = std::io::stdout().lock();
             if json {
                 let payload = serde_json::json!({
                     "game": detected,
                     "matching_jobs": matching_jobs,
                     "paused": hold,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
             } else {
-                println!("game: {}", detected.as_deref().unwrap_or("none"));
-                println!("held_active: {}", hold.is_active());
+                writeln!(stdout, "game: {}", detected.as_deref().unwrap_or("none"))?;
+                writeln!(stdout, "held_active: {}", hold.is_active())?;
                 if !hold.groups.is_empty() {
                     let names: Vec<&str> = hold.groups.iter().map(|g| g.group.as_str()).collect();
-                    println!("held_groups: {}", names.join(", "));
+                    writeln!(stdout, "held_groups: {}", names.join(", "))?;
                 }
                 if !hold.stopped_containers.is_empty() {
-                    println!("stopped_containers: {}", hold.stopped_containers.join(", "));
+                    writeln!(
+                        stdout,
+                        "stopped_containers: {}",
+                        hold.stopped_containers.join(", ")
+                    )?;
                 }
                 if !matching_jobs.is_empty() {
-                    println!("matching_unmanaged_jobs: {:?}", matching_jobs);
+                    writeln!(stdout, "matching_unmanaged_jobs: {:?}", matching_jobs)?;
                 }
             }
             Ok(())
@@ -959,13 +993,15 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Recover(RecoverArgs { dry_run }) => {
             let detector = LinuxGameDetector::new(&cfg.game)?;
             let res = recover_after_boot(&paths, &backend, &sys, &detector, dry_run)?;
-            println!(
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
                 "requeued={:?} skipped_game_tasks={:?} resumed_groups={:?} skipped_game_groups={:?}",
                 res.requeued_tasks,
                 res.skipped_game_tasks,
                 res.resumed_groups,
                 res.skipped_game_groups
-            );
+            )?;
             Ok(())
         }
         Commands::Release => {
@@ -1090,6 +1126,16 @@ pub fn filter_tasks(
     state: ListStateArg,
     limit: usize,
 ) -> Vec<Task> {
+    filter_tasks_at(snap, group, state, limit, now_secs()).0
+}
+
+pub fn filter_tasks_at(
+    snap: &QueueSnapshot,
+    group: Option<&str>,
+    state: ListStateArg,
+    limit: usize,
+    now: u64,
+) -> (Vec<Task>, usize) {
     let mut rows: Vec<Task> = snap
         .tasks
         .iter()
@@ -1099,7 +1145,13 @@ pub fn filter_tasks(
                 matches!(
                     t.state,
                     TaskState::Running | TaskState::Paused | TaskState::Queued | TaskState::Stashed
-                ) || (t.state == TaskState::Done && matches!(t.result, Some(TaskResult::Failed(_))))
+                ) || (t.state == TaskState::Done
+                    && matches!(t.result, Some(TaskResult::Failed(_)))
+                    && crate::html::is_within_window(
+                        t.end.as_deref(),
+                        now as i64,
+                        crate::html::RECENT_FAILURE_WINDOW_SECS,
+                    ))
             }
             ListStateArg::Running => t.state == TaskState::Running,
             ListStateArg::Queued => t.state == TaskState::Queued,
@@ -1123,23 +1175,72 @@ pub fn filter_tasks(
             TaskState::Locked => 4,
             TaskState::Done => 5,
         };
-        (rank, t.id)
+        let tie = if t.state == TaskState::Done {
+            usize::MAX - t.id
+        } else {
+            t.id
+        };
+        (rank, tie)
     });
+    let total_matching = rows.len();
     if rows.len() > limit {
         rows.truncate(limit);
     }
-    rows
+    (rows, total_matching)
 }
 
-pub fn format_task_table(tasks: &[Task], mut w: impl Write) -> Result<()> {
+fn format_task_time(task: &Task, now: i64) -> String {
+    match task.state {
+        TaskState::Running | TaskState::Paused => {
+            crate::html::format_elapsed(task.start.as_deref(), now)
+                .unwrap_or_else(|| "-".to_string())
+        }
+        TaskState::Done => {
+            let (Some(start), Some(end)) = (task.start.as_deref(), task.end.as_deref()) else {
+                return "-".to_string();
+            };
+            let (Ok(s), Ok(e)) = (
+                DateTime::parse_from_rfc3339(start),
+                DateTime::parse_from_rfc3339(end),
+            ) else {
+                return "-".to_string();
+            };
+            crate::html::format_duration_compact((e.timestamp() - s.timestamp()).max(0))
+        }
+        TaskState::Queued | TaskState::Stashed | TaskState::Locked => "-".to_string(),
+    }
+}
+
+fn format_task_deps(deps: &[usize]) -> String {
+    if deps.is_empty() {
+        "-".to_string()
+    } else {
+        deps.iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+pub fn format_task_table(tasks: &[Task], w: impl Write) -> Result<()> {
+    format_task_table_at(tasks, now_secs(), w)
+}
+
+pub fn format_task_table_at(tasks: &[Task], now: u64, mut w: impl Write) -> Result<()> {
     if tasks.is_empty() {
         writeln!(w, "no matching tasks")?;
         return Ok(());
     }
+    let deps_w = tasks
+        .iter()
+        .map(|t| format_task_deps(&t.deps).len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
     writeln!(
         w,
-        "{:<6} {:<8} {:<10} {:<5} LABEL",
-        "ID", "GROUP", "STATE", "PRIO"
+        "{:<6} {:<8} {:<10} {:<5} {:<8} {:<deps_w$} LABEL",
+        "ID", "GROUP", "STATE", "PRIO", "TIME", "DEPS"
     )?;
     for t in tasks {
         let state = match (&t.state, &t.result) {
@@ -1148,26 +1249,61 @@ pub fn format_task_table(tasks: &[Task], mut w: impl Write) -> Result<()> {
             (TaskState::Done, Some(TaskResult::Failed(_))) => "Failed".to_string(),
             (other, _) => format!("{other:?}"),
         };
+        let time = format_task_time(t, now as i64);
+        let deps = format_task_deps(&t.deps);
         writeln!(
             w,
-            "{:<6} {:<8} {:<10} {:<5} {}",
-            t.id, t.group, state, t.priority, t.label
+            "{:<6} {:<8} {:<10} {:<5} {:<8} {:<deps_w$} {}",
+            t.id, t.group, state, t.priority, time, deps, t.label
         )?;
+    }
+    Ok(())
+}
+
+pub fn format_list_footer(
+    rows: &[Task],
+    total_matching: usize,
+    filtered: bool,
+    mut w: impl Write,
+) -> Result<()> {
+    if total_matching > rows.len() {
+        writeln!(
+            w,
+            "\nshowing {} of {} matching tasks — filter with -g GROUP, -s STATE, -n LIMIT, or --json",
+            rows.len(),
+            total_matching
+        )?;
+    } else if !filtered && rows.len() > 15 {
+        let groups: std::collections::BTreeSet<&str> =
+            rows.iter().map(|t| t.group.as_str()).collect();
+        if groups.len() > 1 {
+            let group_count = groups.len();
+            let group_list = groups.into_iter().collect::<Vec<_>>().join(", ");
+            writeln!(
+                w,
+                "\nhint: {} tasks across {group_count} groups ({group_list}) — filter with -g GROUP, -s STATE, or --json",
+                rows.len()
+            )?;
+        }
     }
     Ok(())
 }
 
 fn handle_list<B: QueueBackend>(backend: &B, args: ListArgs) -> Result<()> {
     let snap = backend.snapshot()?;
+    let now = now_secs();
     let state = args.state.unwrap_or(ListStateArg::Active);
     let limit = args.limit.unwrap_or(50);
-    let rows = filter_tasks(&snap, args.group.as_deref(), state, limit);
+    let filtered = args.group.is_some() || args.state.is_some();
+    let (rows, total_matching) = filter_tasks_at(&snap, args.group.as_deref(), state, limit, now);
     let mut stdout = std::io::stdout().lock();
     if args.json {
         writeln!(stdout, "{}", serde_json::to_string_pretty(&rows)?)?;
     } else {
-        format_task_table(&rows, &mut stdout)?;
+        format_task_table_at(&rows, now, &mut stdout)?;
+        format_list_footer(&rows, total_matching, filtered, &mut stdout)?;
     }
+    stdout.flush()?;
     Ok(())
 }
 
@@ -1229,12 +1365,14 @@ fn handle_submit<B: QueueBackend>(cfg: &Config, backend: &B, args: SubmitArgs) -
                     | TaskState::Locked
             )
     }) {
-        println!("{}", existing.id);
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{}", existing.id)?;
         eprintln!("already queued as task {}: {}", existing.id, req.label);
         return Ok(());
     }
     let id = backend.add_task(&req)?;
-    println!("{id}");
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{id}")?;
     Ok(())
 }
 
@@ -1916,5 +2054,137 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    fn make_task(
+        id: usize,
+        group: &str,
+        state: TaskState,
+        start: Option<&str>,
+        end: Option<&str>,
+        deps: Vec<usize>,
+        result: Option<TaskResult>,
+    ) -> Task {
+        Task {
+            id,
+            group: group.to_string(),
+            state,
+            start: start.map(ToOwned::to_owned),
+            end: end.map(ToOwned::to_owned),
+            priority: 0,
+            deps,
+            label: format!("job-{id}"),
+            command: "echo hi".to_string(),
+            enqueue_at: None,
+            result,
+        }
+    }
+
+    #[test]
+    fn active_filter_keeps_only_recent_failures_within_24h() {
+        let now = DateTime::parse_from_rfc3339("2026-12-18T12:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let snap = QueueSnapshot {
+            tasks: vec![
+                make_task(
+                    13,
+                    "cpu",
+                    TaskState::Done,
+                    Some("2026-12-10T10:00:00Z"),
+                    Some("2026-12-10T10:05:00Z"),
+                    vec![],
+                    Some(TaskResult::Failed("1".into())),
+                ),
+                make_task(
+                    207,
+                    "gpu",
+                    TaskState::Done,
+                    Some("2026-12-16T11:00:00Z"),
+                    Some("2026-12-16T11:05:00Z"),
+                    vec![],
+                    Some(TaskResult::Failed("1".into())),
+                ),
+                make_task(
+                    300,
+                    "cpu",
+                    TaskState::Done,
+                    Some("2026-12-18T10:00:00Z"),
+                    Some("2026-12-18T10:05:00Z"),
+                    vec![],
+                    Some(TaskResult::Failed("1".into())),
+                ),
+                make_task(
+                    301,
+                    "cpu",
+                    TaskState::Done,
+                    Some("2026-12-18T11:00:00Z"),
+                    Some("2026-12-18T11:02:00Z"),
+                    vec![],
+                    Some(TaskResult::Success),
+                ),
+                make_task(
+                    302,
+                    "cpu",
+                    TaskState::Running,
+                    Some("2026-12-18T11:30:00Z"),
+                    None,
+                    vec![],
+                    None,
+                ),
+                make_task(303, "cpu", TaskState::Queued, None, None, vec![302], None),
+            ],
+            groups: Default::default(),
+        };
+
+        let (active, total) = filter_tasks_at(&snap, None, ListStateArg::Active, 50, now);
+        assert_eq!(total, 3);
+        let ids: Vec<usize> = active.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![302, 303, 300]);
+
+        let (failed, _) = filter_tasks_at(&snap, None, ListStateArg::Failed, 50, now);
+        let failed_ids: Vec<usize> = failed.iter().map(|t| t.id).collect();
+        assert_eq!(failed_ids, vec![300, 207, 13]);
+    }
+
+    #[test]
+    fn format_task_table_shows_elapsed_time_deps_and_footer() -> Result<()> {
+        let now = DateTime::parse_from_rfc3339("2026-12-18T12:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let tasks = vec![
+            make_task(
+                10,
+                "cpu",
+                TaskState::Running,
+                Some("2026-12-18T11:45:00Z"),
+                None,
+                vec![],
+                None,
+            ),
+            make_task(11, "cpu", TaskState::Queued, None, None, vec![10, 9], None),
+            make_task(
+                12,
+                "cpu",
+                TaskState::Done,
+                Some("2026-12-18T11:00:00Z"),
+                Some("2026-12-18T11:02:30Z"),
+                vec![],
+                Some(TaskResult::Failed("1".into())),
+            ),
+        ];
+
+        let mut buf = Vec::new();
+        format_task_table_at(&tasks, now, &mut buf)?;
+        format_list_footer(&tasks, 42, false, &mut buf)?;
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("TIME"));
+        assert!(out.contains("DEPS"));
+        assert!(out.contains("15m 00s"));
+        assert!(out.contains("10,9"));
+        assert!(out.contains("2m 30s"));
+        assert!(out.contains("showing 3 of 42 matching tasks"));
+        assert!(out.contains("-g GROUP"));
+        Ok(())
     }
 }

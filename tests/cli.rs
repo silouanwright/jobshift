@@ -10,7 +10,8 @@ fn submit_help_contains_lane_decision_table() -> Result<(), Box<dyn std::error::
         .success()
         .stdout(predicate::str::contains("LANE DECISION TABLE"))
         .stdout(predicate::str::contains("--priority"))
-        .stdout(predicate::str::contains("Never bypass jobshift"));
+        .stdout(predicate::str::contains("Never bypass jobshift"))
+        .stdout(predicate::str::contains("deduplicate only active"));
     Ok(())
 }
 
@@ -295,5 +296,42 @@ fn serve_help_and_list_json_work_without_running_servers() -> Result<(), Box<dyn
 
     let parsed: serde_json::Value = serde_json::from_slice(&output)?;
     assert!(parsed.is_array());
+    Ok(())
+}
+
+#[test]
+fn broken_pipe_exits_cleanly_without_panic_or_error() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let bin = assert_cmd::cargo::cargo_bin("jobshift");
+    for args in [&["service", "render"][..], &["spec"][..]] {
+        let mut child = StdCommand::new(&bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut one = [0u8; 1];
+            let _ = stdout.read(&mut one);
+            drop(stdout);
+        }
+
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "args {:?} exited with {:?}; stderr={}",
+            args,
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "args {:?} printed unexpected stderr: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     Ok(())
 }
