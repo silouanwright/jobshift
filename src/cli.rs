@@ -20,7 +20,8 @@ use crate::service::{
 };
 use crate::system::{LinuxSystem, SystemInterface};
 use chrono::{DateTime, Local, Utc};
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -154,13 +155,15 @@ pub enum Commands {
     Spec,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum JobClass {
     Background,
     Priority,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum OverrideModeArg {
     Low,
     Full,
@@ -181,7 +184,8 @@ pub enum StatusFormatArg {
     Html,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum ListStateArg {
     Active,
     Running,
@@ -200,7 +204,8 @@ pub enum ShellArg {
 }
 
 /// List tasks cleanly (defaults to active + recent failed tasks)
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "read")]
 pub struct ListArgs {
     /// Filter by group (e.g. cpu, gpu, prio, default)
@@ -221,11 +226,13 @@ pub struct ListArgs {
 
     /// Output machine-readable JSON
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 }
 
 /// Show detailed metadata for a single task
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "read")]
 pub struct ShowArgs {
     /// Task ID
@@ -233,11 +240,13 @@ pub struct ShowArgs {
 
     /// Output machine-readable JSON
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 }
 
 /// Wait until one or more tasks finish and propagate their exit status
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "read")]
 pub struct WaitArgs {
     /// Task IDs to wait for
@@ -246,23 +255,28 @@ pub struct WaitArgs {
 
     /// Stream live output while waiting (single task ID only)
     #[usage(short = 'f', long)]
+    #[serde(default)]
     pub follow: bool,
 
     /// Print the last N lines of each task's log after completion
     #[usage(long)]
+    #[serde(default)]
     pub tail: Option<usize>,
 
     /// Suppress progress output while waiting
     #[usage(short = 'q', long)]
+    #[serde(default)]
     pub quiet: bool,
 
     /// Output machine-readable JSON result
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 }
 
 /// Show or stream logs for a task
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "read")]
 pub struct LogArgs {
     /// Task ID
@@ -270,23 +284,27 @@ pub struct LogArgs {
 
     /// Stream live output as the task runs
     #[usage(short = 'f', long)]
+    #[serde(default)]
     pub follow: bool,
 
     /// Show only the last N lines
     #[usage(short = 'n', long)]
+    #[serde(default)]
     pub lines: Option<usize>,
 
     /// Show the full task log without truncation
     #[usage(long)]
+    #[serde(default)]
     pub full: bool,
 }
 
 /// Kill one or more running or queued tasks
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "destructive")]
 pub struct CancelArgs {
     /// Send a specific UNIX signal instead of the default kill (e.g. sigterm, sigint, 9)
     #[usage(short = 's', long)]
+    #[serde(default)]
     pub signal: Option<String>,
 
     /// Task IDs to kill
@@ -295,7 +313,7 @@ pub struct CancelArgs {
 }
 
 /// Restart failed or killed tasks in place
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "write")]
 pub struct RetryArgs {
     /// Task IDs to restart in place
@@ -304,7 +322,8 @@ pub struct RetryArgs {
 }
 
 /// Remove finished tasks from queue history
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "destructive")]
 pub struct CleanArgs {
     /// Only remove tasks that finished successfully
@@ -326,11 +345,14 @@ pub struct WatchArgs {
 }
 
 /// Verify system prerequisites (pueued slice, cgroups v2, PSI, GPU, idle, jobshiftd)
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "read")]
 pub struct DoctorArgs {
     /// Output machine-readable JSON
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 }
 
@@ -344,47 +366,57 @@ pub struct CompletionsArgs {
 }
 
 /// Queue a job with deduplication, lane routing, and optional GPU VRAM budgeting
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "write", after_help = SUBMIT_AFTER_HELP)]
 pub struct SubmitArgs {
     /// Shortcut for --class priority (interactive work someone is waiting on, ~<=1h)
     #[usage(long)]
+    #[serde(default)]
     pub priority: bool,
 
     /// Explicit job class (default: background)
     #[usage(long, value_enum)]
+    #[serde(default)]
     pub class: Option<JobClass>,
 
     /// Waiting-queue order within the group (higher starts sooner)
     #[usage(long = "order", alias = "priority-level", allow_negative_numbers)]
+    #[serde(default)]
     pub order: Option<i32>,
 
     /// Start only after the given task ID succeeds (repeatable)
     #[usage(long = "after", var)]
+    #[serde(default)]
     pub after: Vec<usize>,
 
     /// Reserve VRAM and cap PyTorch allocator (e.g. 6G, 11G) for GPU jobs
     #[usage(long)]
+    #[serde(default)]
     pub vram: Option<String>,
 
     /// Target GPU index or `auto` (picks card with most free VRAM; sets ROCR/HIP/CUDA_VISIBLE_DEVICES)
     #[usage(long)]
+    #[serde(default)]
     pub gpu: Option<String>,
 
     /// Start this Docker container via game-safe lock before the job and stop it on exit
     #[usage(long)]
+    #[serde(default)]
     pub container: Option<String>,
 
     /// Block until the submitted (or deduplicated) task finishes and propagate its exit code
     #[usage(long)]
+    #[serde(default)]
     pub wait: bool,
 
     /// Stream live output after submitting (implies --wait)
     #[usage(short = 'f', long)]
+    #[serde(default)]
     pub follow: bool,
 
     /// Print the last N lines of the task's log after completion (use with --wait)
     #[usage(long)]
+    #[serde(default)]
     pub tail: Option<usize>,
 
     /// Resource group: gpu, cpu, prio, or default
@@ -399,20 +431,25 @@ pub struct SubmitArgs {
 }
 
 /// Show live governor mode, memory/PSI pressure, lane capacity, and hints
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "read")]
 pub struct StatusArgs {
     /// Output machine-readable JSON (shortcut for --format json)
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 
     /// Output format: text, json, homepage (flat JSON for gethomepage.dev), or html (self-contained status page)
     #[usage(long, value_enum)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub format: Option<StatusFormatArg>,
 }
 
 /// Temporarily override governor mode (low | full | auto)
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "write")]
 pub struct ModeArgs {
     /// Target mode: low, full, or auto
@@ -420,6 +457,7 @@ pub struct ModeArgs {
     pub mode: OverrideModeArg,
 
     /// Duration such as 30m, 4h, 1d (defaults to config override_default)
+    #[serde(default)]
     pub duration: Option<String>,
 }
 
@@ -433,7 +471,7 @@ pub struct SignalArgs {
 }
 
 /// Set waiting-queue priority order for queued or stashed tasks
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "write")]
 pub struct PriorityArgs {
     /// Numeric priority (higher starts sooner; >= priority_level marks priority in cpu/gpu)
@@ -487,11 +525,14 @@ pub struct MayStartArgs {
 }
 
 /// Inspect live game detection state and held groups/containers/services
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "read")]
 pub struct GameStatusArgs {
     /// Output machine-readable JSON
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 }
 
@@ -592,8 +633,15 @@ pub struct McpArgs {
 #[derive(Debug, Subcommands)]
 pub enum McpAction {
     /// Serve JobShift tools over stdio JSON-RPC 2.0 MCP
-    #[usage(effect = "write")]
-    Serve,
+    Serve(McpServeArgs),
+}
+
+#[derive(Debug, Args)]
+#[usage(effect = "write")]
+pub struct McpServeArgs {
+    /// Expose and allow only read-only tools (derived from usage-rs effect = "read")
+    #[usage(long)]
+    pub read_only: bool,
 }
 
 /// Start, list, inspect logs, or stop managed dev/preview servers in serve.slice
@@ -619,7 +667,7 @@ pub enum ServeAction {
     Logs(ServeLogsArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "write")]
 pub struct ServeStartArgs {
     /// Unique server name (e.g. kirill-preview, gitpress-dev)
@@ -627,14 +675,17 @@ pub struct ServeStartArgs {
 
     /// URL where the server can be reached (displayed in status and HTML dashboard)
     #[usage(long)]
+    #[serde(default)]
     pub url: Option<String>,
 
     /// Auto-stop TTL duration (e.g. 30m, 4h, or 0 for persistent; default 4h)
     #[usage(long)]
+    #[serde(default)]
     pub ttl: Option<String>,
 
     /// Working directory for the server (defaults to current directory)
     #[usage(long)]
+    #[serde(default)]
     pub cwd: Option<PathBuf>,
 
     /// Command to run after `--`
@@ -642,11 +693,14 @@ pub struct ServeStartArgs {
     pub command: Vec<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "read")]
 pub struct ServeListArgs {
     /// Output machine-readable JSON
     #[usage(long)]
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
     pub json: bool,
 
     /// Include recently stopped servers instead of pruning them
@@ -654,7 +708,8 @@ pub struct ServeListArgs {
     pub all: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default, Deserialize, JsonSchema)]
+#[serde(default)]
 #[usage(effect = "write")]
 pub struct ServeStopArgs {
     /// Server name to stop (omit when passing --all)
@@ -665,7 +720,7 @@ pub struct ServeStopArgs {
     pub all: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[usage(effect = "read")]
 pub struct ServeLogsArgs {
     /// Server name
@@ -673,11 +728,17 @@ pub struct ServeLogsArgs {
 
     /// Number of log lines to show
     #[usage(short = 'n', long, default = "50")]
+    #[serde(default = "default_serve_log_lines")]
     pub lines: usize,
 
     /// Follow logs live
     #[usage(short = 'f', long)]
+    #[serde(default)]
     pub follow: bool,
+}
+
+fn default_serve_log_lines() -> usize {
+    50
 }
 
 #[derive(Debug, Serialize)]
@@ -728,6 +789,18 @@ pub struct HomepageStatus {
     pub updated: String,
 }
 
+pub fn find_command_meta(path: &[&str]) -> Option<&'static usage_rs::spec::CommandMeta<'static>> {
+    let mut current = Cli::spec().root;
+    for segment in path {
+        current = current
+            .subcommands
+            .iter()
+            .copied()
+            .find(|sub| sub.cmd.name == *segment)?;
+    }
+    Some(current)
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     let config_path = cli.config.unwrap_or_else(default_config_path);
     let cfg = Config::load(&config_path)?;
@@ -749,10 +822,10 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Mcp(McpArgs { action }) => match action {
-            Some(McpAction::Serve) => {
+            Some(McpAction::Serve(args)) => {
                 let stdin = std::io::stdin().lock();
                 let stdout = std::io::stdout().lock();
-                crate::mcp::serve_stdio(&cfg, &paths, &backend, stdin, stdout)
+                crate::mcp::serve_stdio(&cfg, &paths, &backend, args.read_only, stdin, stdout)
             }
             None => Err(Error::Usage(
                 "missing mcp subcommand (try `jobshift mcp serve`)".into(),
@@ -1688,7 +1761,10 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
         &cfg.slices.batch
     });
 
-    if !LinuxSystem::in_slice(target_slice) && args.vram.is_some() && std::env::var_os("JOBSHIFT_IN_EXEC").is_none() {
+    if !LinuxSystem::in_slice(target_slice)
+        && args.vram.is_some()
+        && std::env::var_os("JOBSHIFT_IN_EXEC").is_none()
+    {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "jobshift".to_string());
@@ -2543,9 +2619,33 @@ mod tests {
     fn compute_wait_outcome_propagates_task_exit_codes() -> Result<()> {
         let snap = QueueSnapshot {
             tasks: vec![
-                make_task(1, "prio", TaskState::Done, None, None, vec![], Some(TaskResult::Success)),
-                make_task(2, "prio", TaskState::Done, None, None, vec![], Some(TaskResult::Failed("Failed:101".into()))),
-                make_task(3, "prio", TaskState::Done, None, None, vec![], Some(TaskResult::Killed)),
+                make_task(
+                    1,
+                    "prio",
+                    TaskState::Done,
+                    None,
+                    None,
+                    vec![],
+                    Some(TaskResult::Success),
+                ),
+                make_task(
+                    2,
+                    "prio",
+                    TaskState::Done,
+                    None,
+                    None,
+                    vec![],
+                    Some(TaskResult::Failed("Failed:101".into())),
+                ),
+                make_task(
+                    3,
+                    "prio",
+                    TaskState::Done,
+                    None,
+                    None,
+                    vec![],
+                    Some(TaskResult::Killed),
+                ),
             ],
             groups: Default::default(),
         };

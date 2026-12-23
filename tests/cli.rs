@@ -231,6 +231,28 @@ fn mcp_serve_responds_to_initialize_and_tools_list() -> Result<(), Box<dyn std::
     assert!(stdout.contains("\"name\":\"jobshift\"") || stdout.contains("\"name\": \"jobshift\""));
     assert!(stdout.contains("jobshift_submit"));
     assert!(stdout.contains("jobshift_status"));
+    assert!(stdout.contains("jobshift_wait"));
+    assert!(stdout.contains("jobshift_clean"));
+
+    let ro_output = Command::cargo_bin("jobshift")?
+        .env("JOBSHIFT_STATE_DIR", dir.path())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "mcp",
+            "serve",
+            "--read-only",
+        ])
+        .write_stdin("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let ro_stdout = String::from_utf8(ro_output)?;
+    assert!(ro_stdout.contains("jobshift_show"));
+    assert!(!ro_stdout.contains("jobshift_submit"));
+    assert!(!ro_stdout.contains("jobshift_cancel"));
     Ok(())
 }
 

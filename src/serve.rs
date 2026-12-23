@@ -364,6 +364,30 @@ pub fn stop_all_servers(paths: &StatePaths) -> Result<Vec<String>> {
     Ok(stopped)
 }
 
+pub fn server_logs_text(name: &str, lines: usize) -> Result<String> {
+    validate_server_name(name)?;
+    let unit = unit_name_for(name);
+    let env = LinuxSystem::user_env();
+    let out = Command::new("journalctl")
+        .args([
+            "--user",
+            "-u",
+            &unit,
+            "-n",
+            &lines.to_string(),
+            "--no-pager",
+        ])
+        .envs(&env)
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::CommandFailed {
+            cmd: format!("journalctl --user -u {unit}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub fn server_logs(name: &str, lines: usize, follow: bool) -> Result<()> {
     validate_server_name(name)?;
     let unit = unit_name_for(name);
