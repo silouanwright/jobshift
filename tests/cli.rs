@@ -335,3 +335,24 @@ fn broken_pipe_exits_cleanly_without_panic_or_error() -> Result<(), Box<dyn std:
     }
     Ok(())
 }
+
+#[test]
+fn new_cli_commands_flags_and_logs_alias_are_available() -> Result<(), Box<dyn std::error::Error>> {
+    for (args, needle) in [
+        (&["wait", "--help"][..], "--tail"),
+        (&["show", "--help"][..], "--json"),
+        (&["clean", "--help"][..], "--successful-only"),
+        (&["log", "--help"][..], "--full"),
+        (&["logs", "--help"][..], "--full"),
+        (&["cancel", "--help"][..], "--signal"),
+        (&["list", "--help"][..], "--all"),
+        (&["submit", "--help"][..], "--wait"),
+    ] {
+        Command::cargo_bin("jobshift")?
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(needle));
+    }
+    Ok(())
+}

@@ -75,7 +75,14 @@ pub enum Commands {
     /// List tasks cleanly (defaults to active + recent failed tasks, omitting historical Done noise)
     List(ListArgs),
 
+    /// Show detailed metadata for a single task
+    Show(ShowArgs),
+
+    /// Wait until one or more tasks finish and propagate their exit status
+    Wait(WaitArgs),
+
     /// Show or stream logs for a task
+    #[usage(alias = "logs")]
     Log(LogArgs),
 
     /// Kill one or more running or queued tasks
@@ -204,11 +211,52 @@ pub struct ListArgs {
     #[usage(short = 's', long, value_enum)]
     pub state: Option<ListStateArg>,
 
+    /// Show all tasks including historical finished tasks (shortcut for --state all)
+    #[usage(short = 'a', long)]
+    pub all: bool,
+
     /// Maximum rows to display (default: 50)
     #[usage(short = 'n', long)]
     pub limit: Option<usize>,
 
     /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Show detailed metadata for a single task
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct ShowArgs {
+    /// Task ID
+    pub id: usize,
+
+    /// Output machine-readable JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+/// Wait until one or more tasks finish and propagate their exit status
+#[derive(Debug, Args)]
+#[usage(effect = "read")]
+pub struct WaitArgs {
+    /// Task IDs to wait for
+    #[usage(var_min = 1)]
+    pub ids: Vec<usize>,
+
+    /// Stream live output while waiting (single task ID only)
+    #[usage(short = 'f', long)]
+    pub follow: bool,
+
+    /// Print the last N lines of each task's log after completion
+    #[usage(long)]
+    pub tail: Option<usize>,
+
+    /// Suppress progress output while waiting
+    #[usage(short = 'q', long)]
+    pub quiet: bool,
+
+    /// Output machine-readable JSON result
     #[usage(long)]
     pub json: bool,
 }
@@ -227,12 +275,20 @@ pub struct LogArgs {
     /// Show only the last N lines
     #[usage(short = 'n', long)]
     pub lines: Option<usize>,
+
+    /// Show the full task log without truncation
+    #[usage(long)]
+    pub full: bool,
 }
 
 /// Kill one or more running or queued tasks
 #[derive(Debug, Args)]
 #[usage(effect = "destructive")]
 pub struct CancelArgs {
+    /// Send a specific UNIX signal instead of the default kill (e.g. sigterm, sigint, 9)
+    #[usage(short = 's', long)]
+    pub signal: Option<String>,
+
     /// Task IDs to kill
     #[usage(var_min = 1)]
     pub ids: Vec<usize>,
@@ -318,6 +374,18 @@ pub struct SubmitArgs {
     /// Start this Docker container via game-safe lock before the job and stop it on exit
     #[usage(long)]
     pub container: Option<String>,
+
+    /// Block until the submitted (or deduplicated) task finishes and propagate its exit code
+    #[usage(long)]
+    pub wait: bool,
+
+    /// Stream live output after submitting (implies --wait)
+    #[usage(short = 'f', long)]
+    pub follow: bool,
+
+    /// Print the last N lines of the task's log after completion (use with --wait)
+    #[usage(long)]
+    pub tail: Option<usize>,
 
     /// Resource group: gpu, cpu, prio, or default
     pub group: String,
@@ -830,11 +898,47 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Priority(PriorityArgs { level, ids }) => backend.set_priority(level, &ids),
         Commands::Submit(args) => handle_submit(&cfg, &backend, args),
         Commands::List(args) => handle_list(&backend, args),
+        Commands::Show(args) => {
+            let task = find_task(&backend, args.id)?;
+            let mut stdout = std::io::stdout().lock();
+            if args.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&task)?)?;
+            } else {
+                format_task_detail(&task, now_secs(), &mut stdout)?;
+            }
+            Ok(())
+        }
+        Commands::Wait(args) => {
+            let outcome = handle_wait(&backend, &args)?;
+            let mut stdout = std::io::stdout().lock();
+            if args.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&outcome)?)?;
+            } else if let Some(lines) = args.tail {
+                for t in &outcome.tasks {
+                    if outcome.tasks.len() > 1 {
+                        writeln!(stdout, "== task {} ({}) ==", t.id, t.label)?;
+                    }
+                    let log = backend.task_log(t.id, Some(lines), false)?;
+                    stdout.write_all(log.as_bytes())?;
+                }
+            } else if !args.quiet && !args.follow {
+                for t in &outcome.tasks {
+                    let state = task_state_label(t);
+                    let time = format_task_time(t, now_secs() as i64);
+                    writeln!(stdout, "{} {} {} {}", t.id, state, time, t.label)?;
+                }
+            }
+            stdout.flush()?;
+            if outcome.exit_code != 0 {
+                std::process::exit(outcome.exit_code);
+            }
+            Ok(())
+        }
         Commands::Log(args) => {
             if args.follow {
                 backend.follow_log(args.id)
             } else {
-                let text = backend.task_log(args.id, args.lines)?;
+                let text = backend.task_log(args.id, args.lines, args.full)?;
                 let mut stdout = std::io::stdout().lock();
                 stdout.write_all(text.as_bytes())?;
                 stdout.flush()?;
@@ -842,9 +946,12 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Cancel(args) => {
-            backend.kill_tasks(&args.ids)?;
+            backend.kill_tasks_with_signal(&args.ids, args.signal.as_deref())?;
             let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "cancelled {:?}", args.ids)?;
+            match args.signal.as_deref() {
+                Some(sig) => writeln!(stdout, "signalled {:?} ({sig})", args.ids)?,
+                None => writeln!(stdout, "cancelled {:?}", args.ids)?,
+            }
             Ok(())
         }
         Commands::Retry(args) => {
@@ -1317,9 +1424,13 @@ pub fn format_list_footer(
 fn handle_list<B: QueueBackend>(backend: &B, args: ListArgs) -> Result<()> {
     let snap = backend.snapshot()?;
     let now = now_secs();
-    let state = args.state.unwrap_or(ListStateArg::Active);
+    let state = if args.all {
+        ListStateArg::All
+    } else {
+        args.state.unwrap_or(ListStateArg::Active)
+    };
     let limit = args.limit.unwrap_or(50);
-    let filtered = args.group.is_some() || args.state.is_some();
+    let filtered = args.group.is_some() || args.state.is_some() || args.all;
     let (rows, total_matching) = filter_tasks_at(&snap, args.group.as_deref(), state, limit, now);
     let mut stdout = std::io::stdout().lock();
     if args.json {
@@ -1330,6 +1441,128 @@ fn handle_list<B: QueueBackend>(backend: &B, args: ListArgs) -> Result<()> {
     }
     stdout.flush()?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WaitOutcome {
+    pub tasks: Vec<Task>,
+    pub all_succeeded: bool,
+    pub exit_code: i32,
+}
+
+fn task_state_label(t: &Task) -> String {
+    match (&t.state, &t.result) {
+        (TaskState::Done, Some(TaskResult::Success)) => "Done".to_string(),
+        (TaskState::Done, Some(TaskResult::Killed)) => "Killed".to_string(),
+        (TaskState::Done, Some(TaskResult::Failed(detail))) => format!("Failed ({detail})"),
+        (other, _) => format!("{other:?}"),
+    }
+}
+
+pub fn find_task<B: QueueBackend>(backend: &B, id: usize) -> Result<Task> {
+    let snap = backend.snapshot()?;
+    snap.tasks
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| Error::Usage(format!("task {id} not found")))
+}
+
+pub fn format_task_detail(task: &Task, now: u64, mut w: impl Write) -> Result<()> {
+    writeln!(w, "id: {}", task.id)?;
+    writeln!(w, "label: {}", task.label)?;
+    writeln!(w, "group: {}", task.group)?;
+    writeln!(w, "state: {}", task_state_label(task))?;
+    writeln!(w, "priority: {}", task.priority)?;
+    writeln!(w, "deps: {}", format_task_deps(&task.deps))?;
+    writeln!(w, "time: {}", format_task_time(task, now as i64))?;
+    if let Some(ref start) = task.start {
+        writeln!(w, "start: {start}")?;
+    }
+    if let Some(ref end) = task.end {
+        writeln!(w, "end: {end}")?;
+    }
+    if let Some(ref enqueue_at) = task.enqueue_at {
+        writeln!(w, "enqueue_at: {enqueue_at}")?;
+    }
+    if !task.command.is_empty() {
+        writeln!(w, "command: {}", task.command)?;
+    }
+    Ok(())
+}
+
+fn parse_failed_exit_code(detail: &str) -> i32 {
+    if let Some(rest) = detail.strip_prefix("Failed:")
+        && let Ok(code) = rest.trim().parse::<i32>()
+    {
+        return code;
+    }
+    detail.trim().parse::<i32>().unwrap_or(1)
+}
+
+pub fn compute_wait_outcome(snap: &QueueSnapshot, ids: &[usize]) -> Result<WaitOutcome> {
+    let mut tasks = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let task = snap
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| Error::Usage(format!("task {id} not found")))?;
+        tasks.push(task);
+    }
+
+    let all_succeeded = tasks
+        .iter()
+        .all(|t| t.state == TaskState::Done && t.result == Some(TaskResult::Success));
+    let exit_code = if all_succeeded {
+        0
+    } else if tasks.len() == 1 {
+        match (&tasks[0].state, &tasks[0].result) {
+            (TaskState::Done, Some(TaskResult::Success)) => 0,
+            (TaskState::Done, Some(TaskResult::Killed)) => 137,
+            (TaskState::Done, Some(TaskResult::Failed(detail))) => parse_failed_exit_code(detail),
+            _ => 1,
+        }
+    } else {
+        1
+    };
+
+    Ok(WaitOutcome {
+        tasks,
+        all_succeeded,
+        exit_code,
+    })
+}
+
+pub fn handle_wait<B: QueueBackend>(backend: &B, args: &WaitArgs) -> Result<WaitOutcome> {
+    if args.follow && args.ids.len() > 1 {
+        return Err(Error::Usage(
+            "--follow supports only a single task ID".into(),
+        ));
+    }
+    if args.follow {
+        let id = args.ids[0];
+        let initial = backend.snapshot()?;
+        if let Some(task) = initial.tasks.iter().find(|t| t.id == id) {
+            if matches!(task.state, TaskState::Queued | TaskState::Stashed) {
+                backend.wait_tasks(&[id], true, Some("running"))?;
+            }
+            let after_start = backend.snapshot()?;
+            if after_start
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.state != TaskState::Done)
+            {
+                let _ = backend.follow_log(id);
+            }
+        }
+        backend.wait_tasks(&[id], true, None)?;
+    } else {
+        backend.wait_tasks(&args.ids, args.quiet || args.json, None)?;
+    }
+    let snap = backend.snapshot()?;
+    compute_wait_outcome(&snap, &args.ids)
 }
 
 pub fn generate_completions(shell: ShellArg) -> String {
@@ -1357,7 +1590,7 @@ pub fn generate_completions(shell: ShellArg) -> String {
         }
     }
 
-    let cmds = "submit list log cancel retry watch status doctor completions mode signal priority exec may-start game-status daemon release recover service config spec";
+    let cmds = "submit list show wait log cancel retry clean watch status doctor completions mode signal priority exec serve mcp may-start game-status daemon release recover service config spec";
     match shell {
         ShellArg::Bash => format!(
             "_jobshift_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _jobshift_completions jobshift\n"
@@ -1379,7 +1612,7 @@ pub fn generate_completions(shell: ShellArg) -> String {
 fn handle_submit<B: QueueBackend>(cfg: &Config, backend: &B, args: SubmitArgs) -> Result<()> {
     let req = plan_submission(cfg, &args)?;
     let snap = backend.snapshot()?;
-    if let Some(existing) = snap.tasks.iter().find(|t| {
+    let id = if let Some(existing) = snap.tasks.iter().find(|t| {
         t.label == req.label
             && matches!(
                 t.state,
@@ -1390,12 +1623,44 @@ fn handle_submit<B: QueueBackend>(cfg: &Config, backend: &B, args: SubmitArgs) -
                     | TaskState::Locked
             )
     }) {
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", existing.id)?;
         eprintln!("already queued as task {}: {}", existing.id, req.label);
+        existing.id
+    } else {
+        backend.add_task(&req)?
+    };
+
+    if args.wait || args.follow {
+        eprintln!("submitted task {id}");
+        let wait_args = WaitArgs {
+            ids: vec![id],
+            follow: args.follow,
+            tail: args.tail,
+            quiet: false,
+            json: false,
+        };
+        let outcome = handle_wait(backend, &wait_args)?;
+        let mut stdout = std::io::stdout().lock();
+        if let Some(lines) = args.tail {
+            let log = backend.task_log(id, Some(lines), false)?;
+            stdout.write_all(log.as_bytes())?;
+        } else if !args.follow {
+            let t = &outcome.tasks[0];
+            writeln!(
+                stdout,
+                "{} {} {} {}",
+                t.id,
+                task_state_label(t),
+                format_task_time(t, now_secs() as i64),
+                t.label
+            )?;
+        }
+        stdout.flush()?;
+        if outcome.exit_code != 0 {
+            std::process::exit(outcome.exit_code);
+        }
         return Ok(());
     }
-    let id = backend.add_task(&req)?;
+
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{id}")?;
     Ok(())
@@ -2025,6 +2290,9 @@ mod tests {
             vram: None,
             gpu: None,
             container: None,
+            wait: false,
+            follow: false,
+            tail: None,
             group: "cpu".into(),
             label: "run-tests".into(),
             command: vec!["cargo".into(), "test".into()],
@@ -2046,6 +2314,9 @@ mod tests {
             vram: Some("6G".into()),
             gpu: Some("auto".into()),
             container: Some("tts-bakeoff".into()),
+            wait: false,
+            follow: false,
+            tail: None,
             group: "gpu".into(),
             label: "ocr-now".into(),
             command: vec!["kraken".into(), "ocr".into()],
@@ -2072,6 +2343,9 @@ mod tests {
             vram: None,
             gpu: None,
             container: None,
+            wait: false,
+            follow: false,
+            tail: None,
             group: "prio".into(),
             label: "bad".into(),
             command: vec!["echo".into()],
@@ -2262,6 +2536,33 @@ mod tests {
         assert!(out.contains("2m 30s"));
         assert!(out.contains("showing 3 of 42 matching tasks"));
         assert!(out.contains("-g GROUP"));
+        Ok(())
+    }
+
+    #[test]
+    fn compute_wait_outcome_propagates_task_exit_codes() -> Result<()> {
+        let snap = QueueSnapshot {
+            tasks: vec![
+                make_task(1, "prio", TaskState::Done, None, None, vec![], Some(TaskResult::Success)),
+                make_task(2, "prio", TaskState::Done, None, None, vec![], Some(TaskResult::Failed("Failed:101".into()))),
+                make_task(3, "prio", TaskState::Done, None, None, vec![], Some(TaskResult::Killed)),
+            ],
+            groups: Default::default(),
+        };
+        let ok = compute_wait_outcome(&snap, &[1])?;
+        assert!(ok.all_succeeded);
+        assert_eq!(ok.exit_code, 0);
+
+        let failed = compute_wait_outcome(&snap, &[2])?;
+        assert!(!failed.all_succeeded);
+        assert_eq!(failed.exit_code, 101);
+
+        let killed = compute_wait_outcome(&snap, &[3])?;
+        assert_eq!(killed.exit_code, 137);
+
+        let mixed = compute_wait_outcome(&snap, &[1, 2])?;
+        assert!(!mixed.all_succeeded);
+        assert_eq!(mixed.exit_code, 1);
         Ok(())
     }
 }

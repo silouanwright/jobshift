@@ -275,6 +275,9 @@ fn dispatch_tool<B: QueueBackend>(
                     .get("container")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                wait: false,
+                follow: false,
+                tail: None,
                 group,
                 label: label.clone(),
                 command,
@@ -315,7 +318,7 @@ fn dispatch_tool<B: QueueBackend>(
                 .get("lines")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            let text = backend.task_log(id, lines).map_err(|e| e.to_string())?;
+            let text = backend.task_log(id, lines, false).map_err(|e| e.to_string())?;
             Ok(json!({ "id": id, "log": text }))
         }
         "jobshift_cancel" => {
@@ -391,7 +394,7 @@ mod tests {
         fn start_tasks(&self, _ids: &[usize]) -> Result<()> {
             Ok(())
         }
-        fn kill_tasks(&self, _ids: &[usize]) -> Result<()> {
+        fn kill_tasks_with_signal(&self, _ids: &[usize], _signal: Option<&str>) -> Result<()> {
             Ok(())
         }
         fn restart_in_place(&self, _ids: &[usize], _stashed: bool) -> Result<()> {
@@ -409,10 +412,13 @@ mod tests {
         fn set_priority(&self, _priority: i32, _ids: &[usize]) -> Result<()> {
             Ok(())
         }
-        fn task_log(&self, id: usize, _lines: Option<usize>) -> Result<String> {
+        fn task_log(&self, id: usize, _lines: Option<usize>, _full: bool) -> Result<String> {
             Ok(format!("hello from {id}"))
         }
         fn follow_log(&self, _id: usize) -> Result<()> {
+            Ok(())
+        }
+        fn wait_tasks(&self, _ids: &[usize], _quiet: bool, _status: Option<&str>) -> Result<()> {
             Ok(())
         }
         fn clean(&self, _successful_only: bool, _group: Option<&str>) -> Result<()> {

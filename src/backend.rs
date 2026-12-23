@@ -76,14 +76,18 @@ pub trait QueueBackend {
     fn set_parallel(&self, group: &str, slots: usize) -> Result<()>;
     fn pause_tasks(&self, ids: &[usize]) -> Result<()>;
     fn start_tasks(&self, ids: &[usize]) -> Result<()>;
-    fn kill_tasks(&self, ids: &[usize]) -> Result<()>;
+    fn kill_tasks_with_signal(&self, ids: &[usize], signal: Option<&str>) -> Result<()>;
+    fn kill_tasks(&self, ids: &[usize]) -> Result<()> {
+        self.kill_tasks_with_signal(ids, None)
+    }
     fn restart_in_place(&self, ids: &[usize], stashed: bool) -> Result<()>;
     fn enqueue_tasks(&self, ids: &[usize]) -> Result<()>;
     fn pause_group(&self, group: &str, wait_only: bool) -> Result<()>;
     fn start_group(&self, group: &str) -> Result<()>;
     fn set_priority(&self, priority: i32, ids: &[usize]) -> Result<()>;
-    fn task_log(&self, id: usize, lines: Option<usize>) -> Result<String>;
+    fn task_log(&self, id: usize, lines: Option<usize>, full: bool) -> Result<String>;
     fn follow_log(&self, id: usize) -> Result<()>;
+    fn wait_tasks(&self, ids: &[usize], quiet: bool, status: Option<&str>) -> Result<()>;
     fn clean(&self, successful_only: bool, group: Option<&str>) -> Result<()>;
 }
 
@@ -230,11 +234,15 @@ impl QueueBackend for PueueCliBackend {
         Ok(())
     }
 
-    fn kill_tasks(&self, ids: &[usize]) -> Result<()> {
+    fn kill_tasks_with_signal(&self, ids: &[usize], signal: Option<&str>) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         let mut args = vec!["kill".to_string()];
+        if let Some(sig) = signal {
+            args.push("-s".to_string());
+            args.push(sig.to_string());
+        }
         args.extend(ids.iter().map(usize::to_string));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run_pueue(&refs)?;
@@ -315,9 +323,11 @@ impl QueueBackend for PueueCliBackend {
         Ok(())
     }
 
-    fn task_log(&self, id: usize, lines: Option<usize>) -> Result<String> {
+    fn task_log(&self, id: usize, lines: Option<usize>, full: bool) -> Result<String> {
         let id_s = id.to_string();
-        if let Some(n) = lines {
+        if full {
+            self.run_pueue(&["log", "--full", &id_s])
+        } else if let Some(n) = lines {
             let n_s = n.to_string();
             self.run_pueue(&["log", "--lines", &n_s, &id_s])
         } else {
@@ -336,6 +346,30 @@ impl QueueBackend for PueueCliBackend {
                 detail: format!("exit status {status}"),
             });
         }
+        Ok(())
+    }
+
+    fn wait_tasks(&self, ids: &[usize], quiet: bool, status: Option<&str>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["wait".to_string()];
+        if quiet {
+            args.push("--quiet".to_string());
+        }
+        if let Some(st) = status {
+            args.push("--status".to_string());
+            args.push(st.to_string());
+        }
+        args.extend(ids.iter().map(usize::to_string));
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&args).envs(LinuxSystem::user_env());
+        if quiet {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        // `pueue wait` exits non-zero when a waited task fails; callers inspect `snapshot()` for
+        // the real task outcome and exit code.
+        let _ = cmd.status()?;
         Ok(())
     }
 

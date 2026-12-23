@@ -1079,8 +1079,9 @@ mod tests {
             }
             Ok(())
         }
-        fn kill_tasks(&self, ids: &[usize]) -> Result<()> {
-            self.ops.borrow_mut().push(format!("kill:{ids:?}"));
+        fn kill_tasks_with_signal(&self, ids: &[usize], signal: Option<&str>) -> Result<()> {
+            let suffix = signal.map(|s| format!(":signal={s}")).unwrap_or_default();
+            self.ops.borrow_mut().push(format!("kill:{ids:?}{suffix}"));
             if let Some(ref mut s) = *self.snap.borrow_mut() {
                 for t in &mut s.tasks {
                     if ids.contains(&t.id) {
@@ -1143,10 +1144,13 @@ mod tests {
         fn set_priority(&self, _priority: i32, _ids: &[usize]) -> Result<()> {
             Ok(())
         }
-        fn task_log(&self, id: usize, _lines: Option<usize>) -> Result<String> {
+        fn task_log(&self, id: usize, _lines: Option<usize>, _full: bool) -> Result<String> {
             Ok(format!("log for task {id}\n"))
         }
         fn follow_log(&self, _id: usize) -> Result<()> {
+            Ok(())
+        }
+        fn wait_tasks(&self, _ids: &[usize], _quiet: bool, _status: Option<&str>) -> Result<()> {
             Ok(())
         }
         fn clean(&self, _successful_only: bool, _group: Option<&str>) -> Result<()> {
