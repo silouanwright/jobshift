@@ -30,6 +30,14 @@ impl fmt::Display for Mode {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootState {
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub last_alive_us: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GovernorState {
     #[serde(default)]
     pub paused: Vec<usize>,
@@ -118,6 +126,7 @@ pub struct Governor<B, S, I, D> {
     last_adjust: u64,
     last_evict: u64,
     last_game_seen: u64,
+    last_boot_write: u64,
     unanswered: u32,
     applied: BTreeMap<(String, String), String>,
     state: GovernorState,
@@ -155,6 +164,7 @@ where
             last_evict: 0,
             // Wait resume_after_seconds after startup/reboot before releasing persisted holds.
             last_game_seen: now_secs,
+            last_boot_write: 0,
             unanswered: 0,
             applied: BTreeMap::new(),
             state,
@@ -339,6 +349,7 @@ where
         let stalled = mem.batch_pressure_avg60 > self.cfg.memory.shrink_above_pressure;
         let max_temp = hw.max_temp_c();
         let thermal_hot = self.cfg.thermal.enabled
+            && (running > 0 || queued > 0)
             && max_temp.is_some_and(|t| t >= self.cfg.thermal.throttle_above_c);
         let thermal_cool = !self.cfg.thermal.enabled
             || max_temp.is_none_or(|t| t <= self.cfg.thermal.resume_below_c);
@@ -712,6 +723,14 @@ where
     }
 
     pub fn tick(&mut self, now_secs: u64) -> StatusReport {
+        if self.last_boot_write == 0 || now_secs.saturating_sub(self.last_boot_write) >= 30 {
+            let boot_state = BootState {
+                boot_id: self.sys.boot_id(),
+                last_alive_us: (now_secs as i64) * 1_000_000,
+            };
+            let _ = write_json_atomic(&self.paths.boot_state(), &boot_state);
+            self.last_boot_write = now_secs;
+        }
         let _ = self.tick_game_guard(now_secs);
 
         let Ok(mut snap) = self.backend.snapshot() else {
@@ -885,7 +904,30 @@ pub fn recover_after_boot<B: QueueBackend, S: SystemInterface, D: GameDetector>(
     let held_groups = hold.held_group_names();
     let mut out = RecoveryOutcome::default();
 
-    if let Some(window) = sys.recent_boot_window()? {
+    let current_boot_id = sys.boot_id();
+    let saved_boot: BootState = read_json_or_default(&paths.boot_state());
+    let now_us = Utc::now().timestamp_micros();
+    let window = if !saved_boot.boot_id.is_empty()
+        && saved_boot.boot_id != current_boot_id
+        && saved_boot.last_alive_us > 0
+    {
+        let upper = sys
+            .recent_boot_window()
+            .ok()
+            .flatten()
+            .map(|w| w.this_first_us)
+            .unwrap_or(now_us);
+        Some(crate::system::BootWindow {
+            prev_last_us: saved_boot.last_alive_us,
+            this_first_us: upper,
+        })
+    } else if !saved_boot.boot_id.is_empty() && saved_boot.boot_id == current_boot_id {
+        None
+    } else {
+        sys.recent_boot_window()?
+    };
+
+    if let Some(window) = window {
         let lo_us = window.prev_last_us - 5 * 60 * 1_000_000;
         let hi_us = window.this_first_us + 10 * 60 * 1_000_000;
         for t in &snap.tasks {
@@ -911,6 +953,16 @@ pub fn recover_after_boot<B: QueueBackend, S: SystemInterface, D: GameDetector>(
         if !dry_run && !out.requeued_tasks.is_empty() {
             backend.restart_in_place(&out.requeued_tasks, false)?;
         }
+    }
+
+    if !dry_run {
+        let _ = write_json_atomic(
+            &paths.boot_state(),
+            &BootState {
+                boot_id: current_boot_id,
+                last_alive_us: now_us,
+            },
+        );
     }
 
     let paused_groups: Vec<String> = snap
@@ -1455,5 +1507,74 @@ mod tests {
         assert!(r.on_battery);
         assert_eq!(r.max_temp_c, Some(92.0));
         assert_eq!(gov.state().paused, vec![2, 3]);
+    }
+
+    #[test]
+    fn boot_recovery_uses_persisted_boot_state_when_journal_rotated() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path().to_path_buf());
+        let prev_us = 1_700_000_000_000_000_i64;
+        write_json_atomic(
+            &paths.boot_state(),
+            &BootState {
+                boot_id: "old-boot".into(),
+                last_alive_us: prev_us,
+            },
+        )?;
+        let killed_end = DateTime::from_timestamp_micros(prev_us)
+            .unwrap()
+            .to_rfc3339();
+        let snap = QueueSnapshot {
+            groups: base_groups(),
+            tasks: vec![Task {
+                id: 7,
+                group: "cpu".into(),
+                state: TaskState::Done,
+                start: None,
+                end: Some(killed_end),
+                priority: 0,
+                deps: Vec::new(),
+                label: "ocr-7".into(),
+                command: String::new(),
+                enqueue_at: None,
+                result: Some(TaskResult::Killed),
+            }],
+        };
+        let backend = MockBackend::with_snapshot(snap);
+        let sys = MockSystem {
+            boot_window: None,
+            ..Default::default()
+        };
+        let first = recover_after_boot(&paths, &backend, &sys, &MockGame(None), false)?;
+        assert_eq!(first.requeued_tasks, vec![7]);
+
+        // Second run in the same boot is idempotent.
+        let second = recover_after_boot(&paths, &backend, &sys, &MockGame(None), false)?;
+        assert!(second.requeued_tasks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn thermal_spike_does_not_shrink_when_background_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path().to_path_buf());
+        let snap = QueueSnapshot {
+            groups: base_groups(),
+            tasks: Vec::new(),
+        };
+        let sys = MockSystem::default();
+        sys.hw.borrow_mut().cpu_temp_c = Some(92.0);
+        let mut gov = Governor::new(
+            Config::default(),
+            paths,
+            MockBackend::with_snapshot(snap),
+            sys,
+            MockIdle(false),
+            MockGame(None),
+            100,
+        );
+        let r = gov.tick(100);
+        assert_eq!(r.slots, Some(Config::default().slots.idle));
+        assert_eq!(gov.shrink, 0);
     }
 }

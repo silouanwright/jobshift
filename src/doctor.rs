@@ -33,6 +33,10 @@ pub struct DoctorReport {
     pub checks: Vec<CheckItem>,
 }
 
+pub fn user_cgroup_has_dmem(controllers_text: &str) -> bool {
+    controllers_text.split_whitespace().any(|c| c == "dmem")
+}
+
 pub fn run_doctor<B: QueueBackend>(
     cfg: &Config,
     paths: &StatePaths,
@@ -97,21 +101,34 @@ pub fn run_doctor<B: QueueBackend>(
     match gpu.vram() {
         Some(v) => {
             let gb = 1024_f64 * 1024.0 * 1024.0;
-            let dmem_note = if Path::new("/sys/fs/cgroup/dmem.capacity").exists() {
-                ", kernel dmem cgroup present"
+            let has_root_dmem = Path::new("/sys/fs/cgroup/dmem.capacity").exists();
+            let uid = LinuxSystem::uid();
+            let user_controllers = fs::read_to_string(format!(
+                "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+            ))
+            .unwrap_or_default();
+            let dmem_delegated = has_root_dmem && user_cgroup_has_dmem(&user_controllers);
+            let (status, dmem_note, fix) = if has_root_dmem && dmem_delegated {
+                (CheckStatus::Pass, ", kernel dmem delegated", None)
+            } else if has_root_dmem {
+                (
+                    CheckStatus::Warn,
+                    ", kernel dmem present but not delegated to user@.service",
+                    Some("Add /etc/systemd/system/user@.service.d/dmem.conf with [Service]\\nDelegate=cpu memory pids dmem (then reboot or daemon-reload)".into()),
+                )
             } else {
-                ""
+                (CheckStatus::Pass, "", None)
             };
             checks.push(CheckItem {
                 name: "gpu_vram".into(),
-                status: CheckStatus::Pass,
+                status,
                 detail: format!(
                     "{}: {:.1} / {:.1} GB used{dmem_note}",
                     v.provider,
                     v.used_bytes as f64 / gb,
                     v.total_bytes as f64 / gb
                 ),
-                fix: None,
+                fix,
             });
         }
         None => checks.push(CheckItem {
@@ -349,5 +366,12 @@ mod tests {
         assert!(out.contains("[FAIL] jobshiftd: stopped"));
         assert!(out.contains("fix: jobshift service install --enable"));
         Ok(())
+    }
+
+    #[test]
+    fn detects_dmem_controller_delegation() {
+        assert!(user_cgroup_has_dmem("cpu memory pids dmem\n"));
+        assert!(!user_cgroup_has_dmem("cpu memory pids\n"));
+        assert!(!user_cgroup_has_dmem("cpu dmem_other\n"));
     }
 }

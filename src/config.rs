@@ -450,6 +450,10 @@ impl StatePaths {
     pub fn servers(&self) -> PathBuf {
         self.root.join("servers.json")
     }
+
+    pub fn boot_state(&self) -> PathBuf {
+        self.root.join("boot.json")
+    }
 }
 
 pub fn home_dir() -> PathBuf {

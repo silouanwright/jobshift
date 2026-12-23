@@ -1398,6 +1398,37 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
         &cfg.slices.batch
     });
 
+    if !LinuxSystem::in_slice(target_slice) && args.vram.is_some() && std::env::var_os("JOBSHIFT_IN_EXEC").is_none() {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "jobshift".to_string());
+        let mut reexec = vec![
+            "JOBSHIFT_IN_EXEC=1".to_string(),
+            exe,
+            "exec".to_string(),
+            "--slice".to_string(),
+            target_slice.to_string(),
+        ];
+        if args.priority {
+            reexec.push("--priority".to_string());
+        }
+        if let Some(ref vram) = args.vram {
+            reexec.push("--vram".to_string());
+            reexec.push(vram.clone());
+        }
+        if let Some(ref gpu_sel) = args.gpu {
+            reexec.push("--gpu".to_string());
+            reexec.push(gpu_sel.clone());
+        }
+        if let Some(ref container) = args.container {
+            reexec.push("--container".to_string());
+            reexec.push(container.clone());
+        }
+        reexec.push("--".to_string());
+        reexec.extend(args.command.iter().cloned());
+        return LinuxSystem::exec_in_slice(target_slice, "env", &reexec);
+    }
+
     if !LinuxSystem::in_slice(target_slice)
         && args.vram.is_none()
         && args.gpu.is_none()
@@ -1644,9 +1675,17 @@ pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
                     g.paused.len(),
                     g.queued.unwrap_or(0)
                 )?;
+                let bg_gpu_note = if g.batch_gb >= 0.5
+                    && g.running.unwrap_or(0) == 0
+                    && status.lanes.as_ref().is_some_and(|l| l.gpu_active > 0)
+                {
+                    "includes background gpu; "
+                } else {
+                    ""
+                };
                 writeln!(
                     w,
-                    "memory: batch {:.1} GB (ceiling {}), {:.1} GB available, batch stalled {:.1}%, machine stalled {:.1}%",
+                    "memory: batch {:.1} GB ({bg_gpu_note}ceiling {}), {:.1} GB available, batch stalled {:.1}%, machine stalled {:.1}%",
                     g.batch_gb,
                     g.memory_high.as_deref().unwrap_or("-"),
                     g.available_gb,
