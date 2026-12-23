@@ -664,13 +664,19 @@ mod tests {
         }"#;
         let snap = parse_pueue_snapshot(sample)?;
         assert_eq!(snap.tasks.len(), 4);
-        assert_eq!(snap.tasks[0].result, Some(TaskResult::Failed("Failed:101".into())));
+        assert_eq!(
+            snap.tasks[0].result,
+            Some(TaskResult::Failed("Failed:101".into()))
+        );
         assert_eq!(
             snap.tasks[1].result,
             Some(TaskResult::Failed("FailedToSpawn:\"No such file\"".into()))
         );
         assert_eq!(snap.tasks[2].state, TaskState::Stashed);
-        assert_eq!(snap.tasks[2].enqueue_at.as_deref(), Some("2026-12-24T00:00:00Z"));
+        assert_eq!(
+            snap.tasks[2].enqueue_at.as_deref(),
+            Some("2026-12-24T00:00:00Z")
+        );
         assert_eq!(snap.tasks[3].state, TaskState::Queued);
         Ok(())
     }

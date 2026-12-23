@@ -178,8 +178,8 @@ impl LinuxSystem {
         use std::os::unix::process::CommandExt;
 
         let env = Self::user_env();
-        let has_user_bus =
-            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || Self::runtime_dir().join("bus").exists();
+        let has_user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+            || Self::runtime_dir().join("bus").exists();
 
         if has_user_bus {
             let unit = Self::unique_scope_unit("jobshift");
