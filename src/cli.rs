@@ -84,6 +84,9 @@ pub enum Commands {
     /// Restart failed or killed tasks in place
     Retry(RetryArgs),
 
+    /// Remove finished tasks from queue history
+    Clean(CleanArgs),
+
     /// Live-refreshing terminal view of governor mode, lanes, and active jobs
     Watch(WatchArgs),
 
@@ -242,6 +245,19 @@ pub struct RetryArgs {
     /// Task IDs to restart in place
     #[usage(var_min = 1)]
     pub ids: Vec<usize>,
+}
+
+/// Remove finished tasks from queue history
+#[derive(Debug, Args)]
+#[usage(effect = "destructive")]
+pub struct CleanArgs {
+    /// Only remove tasks that finished successfully
+    #[usage(short = 's', long)]
+    pub successful_only: bool,
+
+    /// Only clean tasks in the given group
+    #[usage(short = 'g', long)]
+    pub group: Option<String>,
 }
 
 /// Live-refreshing terminal view of governor mode, lanes, and active jobs
@@ -835,6 +851,15 @@ pub fn run(cli: Cli) -> Result<()> {
             backend.restart_in_place(&args.ids, false)?;
             let mut stdout = std::io::stdout().lock();
             writeln!(stdout, "restarted {:?}", args.ids)?;
+            Ok(())
+        }
+        Commands::Clean(args) => {
+            backend.clean(args.successful_only, args.group.as_deref())?;
+            let mut stdout = std::io::stdout().lock();
+            match args.group.as_deref() {
+                Some(g) => writeln!(stdout, "cleaned finished tasks in group '{g}'")?,
+                None => writeln!(stdout, "cleaned finished tasks")?,
+            }
             Ok(())
         }
         Commands::Watch(args) => {
@@ -1473,6 +1498,8 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
                 .as_deref()
                 == Some("running");
             if !container_already_up {
+                const BACKOFF_SECS: &[u64] = &[2, 5, 10, 15, 30];
+                let mut attempt = 0usize;
                 loop {
                     let current = provider
                         .select_gpu(Some(&info.index.to_string()))
@@ -1480,13 +1507,15 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
                     if current.free_bytes() >= need.saturating_add(reserve) {
                         break;
                     }
+                    let wait_s = BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)];
                     eprintln!(
-                        "jobshift: waiting for GPU {} VRAM ({:.1} GiB free, need {vram_str} + {} desktop reserve)",
+                        "jobshift: waiting for GPU {} VRAM ({:.1} GiB free, need {vram_str} + {} desktop reserve; retrying in {wait_s}s)",
                         info.index,
                         current.free_bytes() as f64 / (1024_f64 * 1024.0 * 1024.0),
                         cfg.gpu.desktop_reserve
                     );
-                    std::thread::sleep(Duration::from_secs(30));
+                    std::thread::sleep(Duration::from_secs(wait_s));
+                    attempt += 1;
                 }
             }
         }

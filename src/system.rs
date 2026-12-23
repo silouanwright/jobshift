@@ -171,29 +171,17 @@ impl LinuxSystem {
         format!("{prefix}-{pid}-{nanos}-{seq}")
     }
 
-    /// Probes whether `systemd-run --user --scope` works for `slice`, then runs `program` inside
-    /// a uniquely named scope and stops that scope on exit so detached grandchildren cannot leak
-    /// inside `batch.slice` or `prio.slice`. Falls back to running directly with a stderr warning.
+    /// Runs `program` inside a uniquely named systemd user scope and stops that scope on exit so
+    /// detached grandchildren cannot leak inside `batch.slice` or `prio.slice`. Falls back to
+    /// running directly with a stderr warning when no user bus or `systemd-run` is available.
     pub fn exec_in_slice(slice: &str, program: &str, args: &[String]) -> Result<()> {
         use std::os::unix::process::CommandExt;
 
         let env = Self::user_env();
-        let probe = Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                &format!("--slice={slice}"),
-                "--",
-                "true",
-            ])
-            .envs(&env)
-            .output();
+        let has_user_bus =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || Self::runtime_dir().join("bus").exists();
 
-        if let Ok(out) = probe
-            && out.status.success()
-        {
+        if has_user_bus {
             let unit = Self::unique_scope_unit("jobshift");
             let run_args = scope_run_args(&unit, slice, program, args);
             let mut cmd = Command::new("systemd-run");
@@ -217,16 +205,21 @@ impl LinuxSystem {
                 );
             }
 
-            let mut child = cmd.spawn()?;
-            ACTIVE_SCOPE_CHILD.store(child.id() as i32, Ordering::Relaxed);
-            let _guard = ScopeGuard {
-                unit: &unit,
-                env: &env,
-            };
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    ACTIVE_SCOPE_CHILD.store(child.id() as i32, Ordering::Relaxed);
+                    let _guard = ScopeGuard {
+                        unit: &unit,
+                        env: &env,
+                    };
 
-            let status = child.wait()?;
-            drop(_guard);
-            std::process::exit(exit_code_from_status(status));
+                    let status = child.wait()?;
+                    drop(_guard);
+                    std::process::exit(exit_code_from_status(status));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(Error::Io(err)),
+            }
         }
 
         eprintln!("jobshift: cannot start systemd scope in {slice}; running without one");

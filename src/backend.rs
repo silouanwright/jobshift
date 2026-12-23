@@ -84,6 +84,7 @@ pub trait QueueBackend {
     fn set_priority(&self, priority: i32, ids: &[usize]) -> Result<()>;
     fn task_log(&self, id: usize, lines: Option<usize>) -> Result<String>;
     fn follow_log(&self, id: usize) -> Result<()>;
+    fn clean(&self, successful_only: bool, group: Option<&str>) -> Result<()>;
 }
 
 #[derive(Debug, Clone)]
@@ -337,83 +338,134 @@ impl QueueBackend for PueueCliBackend {
         }
         Ok(())
     }
+
+    fn clean(&self, successful_only: bool, group: Option<&str>) -> Result<()> {
+        let mut args = vec!["clean".to_string()];
+        if successful_only {
+            args.push("-s".to_string());
+        }
+        if let Some(g) = group {
+            args.push("-g".to_string());
+            args.push(g.to_string());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run_pueue(&refs)?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSnapshot {
+    #[serde(default)]
+    tasks: BTreeMap<String, RawTask>,
+    #[serde(default)]
+    groups: BTreeMap<String, RawGroup>,
+}
+
+#[derive(Deserialize)]
+struct RawGroup {
+    #[serde(default)]
+    status: String,
+    #[serde(default = "default_parallel_tasks")]
+    parallel_tasks: usize,
+}
+
+fn default_parallel_tasks() -> usize {
+    1
+}
+
+#[derive(Deserialize)]
+struct RawTask {
+    #[serde(default)]
+    id: usize,
+    #[serde(default = "default_group_name")]
+    group: String,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    original_command: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<usize>,
+    #[serde(default)]
+    status: Option<RawTaskStatus>,
+}
+
+fn default_group_name() -> String {
+    "default".to_string()
+}
+
+#[derive(Deserialize)]
+struct RawStatusInner {
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+    #[serde(default)]
+    enqueue_at: Option<String>,
+    #[serde(default)]
+    result: Option<RawTaskResult>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTaskStatus {
+    Unit(String),
+    Map(BTreeMap<String, RawStatusInner>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTaskResult {
+    Unit(String),
+    Map(BTreeMap<String, Value>),
 }
 
 pub fn parse_pueue_snapshot(raw: &str) -> Result<QueueSnapshot> {
-    let root: Value = serde_json::from_str(raw)?;
-    let mut tasks = Vec::new();
-    if let Some(map) = root.get("tasks").and_then(Value::as_object) {
-        for v in map.values() {
-            let id = v.get("id").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let group = v
-                .get("group")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
-            let priority = v.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let label = v
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let command = v
-                .get("command")
-                .or_else(|| v.get("original_command"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let deps = v
-                .get("dependencies")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_u64().map(|n| n as usize))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (state, start, end, enqueue_at, result) = parse_task_status(v.get("status"));
-            tasks.push(Task {
-                id,
-                group,
-                state,
-                start,
-                end,
-                priority,
-                deps,
-                label,
-                command,
-                enqueue_at,
-                result,
-            });
-        }
+    let root: RawSnapshot = serde_json::from_str(raw)?;
+    let mut tasks = Vec::with_capacity(root.tasks.len());
+    for v in root.tasks.into_values() {
+        let (state, start, end, enqueue_at, result) = parse_raw_task_status(v.status);
+        tasks.push(Task {
+            id: v.id,
+            group: v.group,
+            state,
+            start,
+            end,
+            priority: v.priority,
+            deps: v.dependencies,
+            label: v.label.unwrap_or_default(),
+            command: v.command.or(v.original_command).unwrap_or_default(),
+            enqueue_at,
+            result,
+        });
     }
     tasks.sort_by_key(|t| t.id);
 
     let mut groups = BTreeMap::new();
-    if let Some(map) = root.get("groups").and_then(Value::as_object) {
-        for (name, v) in map {
-            let status = match v.get("status").and_then(Value::as_str) {
-                Some("Paused") => GroupStatus::Paused,
-                Some("Reset") => GroupStatus::Reset,
-                _ => GroupStatus::Running,
-            };
-            let parallel_tasks =
-                v.get("parallel_tasks").and_then(Value::as_u64).unwrap_or(1) as usize;
-            groups.insert(
-                name.clone(),
-                GroupInfo {
-                    status,
-                    parallel_tasks,
-                },
-            );
-        }
+    for (name, v) in root.groups {
+        let status = match v.status.as_str() {
+            "Paused" => GroupStatus::Paused,
+            "Reset" => GroupStatus::Reset,
+            _ => GroupStatus::Running,
+        };
+        groups.insert(
+            name,
+            GroupInfo {
+                status,
+                parallel_tasks: v.parallel_tasks,
+            },
+        );
     }
 
     Ok(QueueSnapshot { tasks, groups })
 }
 
-fn parse_task_status(
-    status: Option<&Value>,
+fn parse_raw_task_status(
+    status: Option<RawTaskStatus>,
 ) -> (
     TaskState,
     Option<String>,
@@ -421,36 +473,22 @@ fn parse_task_status(
     Option<String>,
     Option<TaskResult>,
 ) {
-    let Some(val) = status else {
-        return (TaskState::Queued, None, None, None, None);
-    };
-    if let Some(s) = val.as_str() {
-        return (str_to_state(s), None, None, None, None);
+    match status {
+        None => (TaskState::Queued, None, None, None, None),
+        Some(RawTaskStatus::Unit(s)) => (str_to_state(&s), None, None, None, None),
+        Some(RawTaskStatus::Map(map)) => {
+            let Some((key, inner)) = map.into_iter().next() else {
+                return (TaskState::Queued, None, None, None, None);
+            };
+            let state = str_to_state(&key);
+            let result = if state == TaskState::Done {
+                inner.result.map(parse_raw_task_result)
+            } else {
+                None
+            };
+            (state, inner.start, inner.end, inner.enqueue_at, result)
+        }
     }
-    if let Some(obj) = val.as_object()
-        && let Some((key, inner)) = obj.iter().next()
-    {
-        let state = str_to_state(key);
-        let start = inner
-            .get("start")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let end = inner
-            .get("end")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let enqueue_at = inner
-            .get("enqueue_at")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let result = if state == TaskState::Done {
-            inner.get("result").map(parse_task_result)
-        } else {
-            None
-        };
-        return (state, start, end, enqueue_at, result);
-    }
-    (TaskState::Queued, None, None, None, None)
 }
 
 fn str_to_state(name: &str) -> TaskState {
@@ -464,20 +502,21 @@ fn str_to_state(name: &str) -> TaskState {
     }
 }
 
-fn parse_task_result(v: &Value) -> TaskResult {
-    if let Some(s) = v.as_str() {
-        return match s {
+fn parse_raw_task_result(v: RawTaskResult) -> TaskResult {
+    match v {
+        RawTaskResult::Unit(s) => match s.as_str() {
             "Success" => TaskResult::Success,
             "Killed" => TaskResult::Killed,
-            other => TaskResult::Failed(other.to_string()),
-        };
+            _ => TaskResult::Failed(s),
+        },
+        RawTaskResult::Map(map) => {
+            if let Some((k, val)) = map.into_iter().next() {
+                TaskResult::Failed(format!("{k}:{val}"))
+            } else {
+                TaskResult::Failed("unknown".to_string())
+            }
+        }
     }
-    if let Some(obj) = v.as_object()
-        && let Some((k, val)) = obj.iter().next()
-    {
-        return TaskResult::Failed(format!("{k}:{val}"));
-    }
-    TaskResult::Failed("unknown".to_string())
 }
 
 pub fn shell_quote(arg: &str) -> String {
@@ -543,5 +582,62 @@ mod tests {
         assert_eq!(shell_quote("simple/path-1.txt"), "simple/path-1.txt");
         assert_eq!(shell_quote("hello world"), "'hello world'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn parses_typed_snapshot_skipping_envs_and_handling_all_variants() -> Result<()> {
+        let sample = r#"{
+          "groups": {
+            "cpu": {"status": "Running", "parallel_tasks": 4}
+          },
+          "tasks": {
+            "1": {
+              "id": 1,
+              "group": "cpu",
+              "priority": 0,
+              "label": "ok",
+              "command": "echo hi",
+              "envs": {"HUGE_VAR": "x", "PATH": "/bin"},
+              "dependencies": [],
+              "status": {"Done": {"start": "2026-12-12T09:00:00Z", "end": "2026-12-12T09:01:00Z", "result": {"Failed": 101}}}
+            },
+            "2": {
+              "id": 2,
+              "group": "cpu",
+              "priority": 0,
+              "label": "spawn-err",
+              "envs": {"FOO": "bar"},
+              "dependencies": [],
+              "status": {"Done": {"result": {"FailedToSpawn": "No such file"}}}
+            },
+            "3": {
+              "id": 3,
+              "group": "cpu",
+              "priority": 0,
+              "label": "stashed",
+              "dependencies": [],
+              "status": {"Stashed": {"enqueue_at": "2026-12-24T00:00:00Z"}}
+            },
+            "4": {
+              "id": 4,
+              "group": "cpu",
+              "priority": 0,
+              "label": "queued-unit",
+              "dependencies": [],
+              "status": "Queued"
+            }
+          }
+        }"#;
+        let snap = parse_pueue_snapshot(sample)?;
+        assert_eq!(snap.tasks.len(), 4);
+        assert_eq!(snap.tasks[0].result, Some(TaskResult::Failed("Failed:101".into())));
+        assert_eq!(
+            snap.tasks[1].result,
+            Some(TaskResult::Failed("FailedToSpawn:\"No such file\"".into()))
+        );
+        assert_eq!(snap.tasks[2].state, TaskState::Stashed);
+        assert_eq!(snap.tasks[2].enqueue_at.as_deref(), Some("2026-12-24T00:00:00Z"));
+        assert_eq!(snap.tasks[3].state, TaskState::Queued);
+        Ok(())
     }
 }

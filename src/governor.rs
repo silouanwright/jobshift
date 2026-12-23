@@ -1149,6 +1149,9 @@ mod tests {
         fn follow_log(&self, _id: usize) -> Result<()> {
             Ok(())
         }
+        fn clean(&self, _successful_only: bool, _group: Option<&str>) -> Result<()> {
+            Ok(())
+        }
     }
 
     struct MockSystem {
