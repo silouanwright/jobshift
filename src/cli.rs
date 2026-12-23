@@ -1218,6 +1218,12 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Daemon => {
+            if cfg.gpu.use_dmem_cgroup {
+                let _ = crate::system::ensure_user_dmem_propagated(&[
+                    &cfg.slices.batch,
+                    &cfg.slices.priority,
+                ]);
+            }
             let now = now_secs();
             let interval = cfg.interval_seconds.max(1);
             let hook_cfg = cfg.status_hook.clone();
@@ -1760,6 +1766,10 @@ fn handle_exec(cfg: &Config, paths: &StatePaths, sys: &LinuxSystem, args: ExecAr
     } else {
         &cfg.slices.batch
     });
+
+    if args.vram.is_some() && cfg.gpu.use_dmem_cgroup {
+        let _ = crate::system::ensure_user_dmem_propagated(&[target_slice]);
+    }
 
     if !LinuxSystem::in_slice(target_slice)
         && args.vram.is_some()

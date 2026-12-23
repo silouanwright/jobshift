@@ -511,6 +511,39 @@ pub fn read_on_battery(power_root: &Path) -> bool {
     saw_battery && discharging && !ac_online
 }
 
+fn ensure_cgroup_dmem_enabled(dir: &Path) -> bool {
+    let Ok(controllers) = fs::read_to_string(dir.join("cgroup.controllers")) else {
+        return false;
+    };
+    if !controllers.split_whitespace().any(|c| c == "dmem") {
+        return false;
+    }
+    let subtree_path = dir.join("cgroup.subtree_control");
+    if let Ok(subtree) = fs::read_to_string(&subtree_path)
+        && subtree.split_whitespace().any(|c| c == "dmem")
+    {
+        return true;
+    }
+    fs::write(&subtree_path, "+dmem\n").is_ok()
+}
+
+pub fn ensure_user_dmem_propagated(slices: &[&str]) -> bool {
+    let uid = LinuxSystem::uid();
+    let user_dir = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    ));
+    if !ensure_cgroup_dmem_enabled(&user_dir) {
+        return false;
+    }
+    for slice in slices {
+        let slice_dir = user_dir.join(slice);
+        if slice_dir.is_dir() {
+            let _ = ensure_cgroup_dmem_enabled(&slice_dir);
+        }
+    }
+    true
+}
+
 /// Opportunistically write a kernel `dmem.max` VRAM cap into the current process's cgroup v2 scope
 /// when the `dmem` controller is delegated to the user slice (Linux 6.14+).
 pub fn apply_current_scope_dmem_max(region: &str, bytes: u64) -> bool {
@@ -520,9 +553,16 @@ pub fn apply_current_scope_dmem_max(region: &str, bytes: u64) -> bool {
     let Some(rel) = cg.lines().find_map(|l| l.strip_prefix("0::")) else {
         return false;
     };
-    let dmem_max = PathBuf::from("/sys/fs/cgroup")
-        .join(rel.trim_start_matches('/'))
-        .join("dmem.max");
+    let scope_dir = PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let dmem_max = scope_dir.join("dmem.max");
+    if !dmem_max.exists()
+        && let Some(slice_dir) = scope_dir.parent()
+    {
+        if let Some(user_dir) = slice_dir.parent() {
+            let _ = ensure_cgroup_dmem_enabled(user_dir);
+        }
+        let _ = ensure_cgroup_dmem_enabled(slice_dir);
+    }
     if !dmem_max.exists() {
         return false;
     }
@@ -651,6 +691,36 @@ mod tests {
 
         fs::write(ps.join("AC/online"), "1\n")?;
         assert!(!read_on_battery(&ps));
+        Ok(())
+    }
+
+    #[test]
+    fn ensures_cgroup_dmem_enabled_when_available() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+
+        fs::write(path.join("cgroup.controllers"), "cpu memory pids\n")?;
+        fs::write(path.join("cgroup.subtree_control"), "cpu memory\n")?;
+        assert!(!ensure_cgroup_dmem_enabled(path));
+        assert_eq!(
+            fs::read_to_string(path.join("cgroup.subtree_control"))?,
+            "cpu memory\n"
+        );
+
+        fs::write(path.join("cgroup.controllers"), "cpu memory pids dmem\n")?;
+        fs::write(path.join("cgroup.subtree_control"), "cpu memory dmem\n")?;
+        assert!(ensure_cgroup_dmem_enabled(path));
+        assert_eq!(
+            fs::read_to_string(path.join("cgroup.subtree_control"))?,
+            "cpu memory dmem\n"
+        );
+
+        fs::write(path.join("cgroup.subtree_control"), "cpu memory\n")?;
+        assert!(ensure_cgroup_dmem_enabled(path));
+        assert_eq!(
+            fs::read_to_string(path.join("cgroup.subtree_control"))?,
+            "+dmem\n"
+        );
         Ok(())
     }
 }

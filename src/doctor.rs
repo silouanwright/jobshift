@@ -37,6 +37,10 @@ pub fn user_cgroup_has_dmem(controllers_text: &str) -> bool {
     controllers_text.split_whitespace().any(|c| c == "dmem")
 }
 
+pub fn dmem_subtree_ready(user_subtree: &str, slice_subtrees: &[&str]) -> bool {
+    user_cgroup_has_dmem(user_subtree) && slice_subtrees.iter().all(|s| user_cgroup_has_dmem(s))
+}
+
 pub fn run_doctor<B: QueueBackend>(
     cfg: &Config,
     paths: &StatePaths,
@@ -103,18 +107,38 @@ pub fn run_doctor<B: QueueBackend>(
             let gb = 1024_f64 * 1024.0 * 1024.0;
             let has_root_dmem = Path::new("/sys/fs/cgroup/dmem.capacity").exists();
             let uid = LinuxSystem::uid();
-            let user_controllers = fs::read_to_string(format!(
-                "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
-            ))
-            .unwrap_or_default();
+            let user_cgroup =
+                format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+            let user_controllers =
+                fs::read_to_string(format!("{user_cgroup}/cgroup.controllers")).unwrap_or_default();
+            let user_subtree = fs::read_to_string(format!("{user_cgroup}/cgroup.subtree_control"))
+                .unwrap_or_default();
+            let mut slice_subtrees = Vec::new();
+            for slice in [&cfg.slices.batch, &cfg.slices.priority] {
+                let slice_dir = Path::new(&user_cgroup).join(slice);
+                if slice_dir.is_dir() {
+                    slice_subtrees.push(
+                        fs::read_to_string(slice_dir.join("cgroup.subtree_control"))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            let slice_refs: Vec<&str> = slice_subtrees.iter().map(String::as_str).collect();
             let dmem_delegated = has_root_dmem && user_cgroup_has_dmem(&user_controllers);
-            let (status, dmem_note, fix) = if has_root_dmem && dmem_delegated {
+            let slices_ready = dmem_subtree_ready(&user_subtree, &slice_refs);
+            let (status, dmem_note, fix) = if has_root_dmem && dmem_delegated && slices_ready {
                 (CheckStatus::Pass, ", kernel dmem delegated", None)
+            } else if has_root_dmem && dmem_delegated {
+                (
+                    CheckStatus::Warn,
+                    ", kernel dmem delegated to user@.service but not enabled in slice subtree_control",
+                    Some("Restart jobshiftd (systemctl --user restart jobshiftd.service) to propagate +dmem into batch.slice/prio.slice".into()),
+                )
             } else if has_root_dmem {
                 (
                     CheckStatus::Warn,
                     ", kernel dmem present but not delegated to user@.service",
-                    Some("Add /etc/systemd/system/user@.service.d/dmem.conf with [Service]\\nDelegate=cpu memory pids dmem (then reboot or daemon-reload)".into()),
+                    Some("Install /etc/systemd/system/user@.service.d/40-jobshift-dmem.conf with ExecStartPre=-+/bin/sh -c \"echo +dmem | tee /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/user.slice/cgroup.subtree_control /sys/fs/cgroup/user.slice/user-%i.slice/cgroup.subtree_control /sys/fs/cgroup/user.slice/user-%i.slice/user@%i.service/cgroup.subtree_control >/dev/null\" and run sudo systemctl daemon-reload (systemd 262 ignores Delegate=... dmem)".into()),
                 )
             } else {
                 (CheckStatus::Pass, "", None)
@@ -373,5 +397,17 @@ mod tests {
         assert!(user_cgroup_has_dmem("cpu memory pids dmem\n"));
         assert!(!user_cgroup_has_dmem("cpu memory pids\n"));
         assert!(!user_cgroup_has_dmem("cpu dmem_other\n"));
+        assert!(dmem_subtree_ready(
+            "cpu memory pids dmem\n",
+            &["memory pids dmem\n", "dmem\n"]
+        ));
+        assert!(!dmem_subtree_ready(
+            "cpu memory pids\n",
+            &["memory pids dmem\n"]
+        ));
+        assert!(!dmem_subtree_ready(
+            "cpu memory pids dmem\n",
+            &["memory pids\n"]
+        ));
     }
 }
