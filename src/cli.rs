@@ -1720,9 +1720,18 @@ pub fn format_status(status: &CombinedStatus, mut w: impl Write) -> Result<()> {
                     .ttl_remaining_secs
                     .map(|r| format!("{} left", crate::serve::format_duration_short(r)))
                     .unwrap_or_else(|| "persist".to_string());
+                let paused_tag = if s.paused {
+                    if s.paused_reason.as_deref() == Some("game") {
+                        " [paused: game]"
+                    } else {
+                        " [paused]"
+                    }
+                } else {
+                    ""
+                };
                 match s.url.as_deref() {
-                    Some(u) => format!("{} ({u}, {mem}, {ttl})", s.name),
-                    None => format!("{} ({mem}, {ttl})", s.name),
+                    Some(u) => format!("{} ({u}, {mem}, {ttl}){paused_tag}", s.name),
+                    None => format!("{} ({mem}, {ttl}){paused_tag}", s.name),
                 }
             })
             .collect();

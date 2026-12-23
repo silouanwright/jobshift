@@ -348,7 +348,11 @@ pub fn find_unmanaged_job_pids(patterns: &[Regex], procs: &[ProcEntry]) -> Vec<i
     let pueue_tree = descendants(procs, &pueued_roots);
     let managed_by_slice: HashSet<i32> = procs
         .iter()
-        .filter(|p| p.cgroup.contains("/batch.slice/") || p.cgroup.contains("/prio.slice/"))
+        .filter(|p| {
+            p.cgroup.contains("/batch.slice/")
+                || p.cgroup.contains("/prio.slice/")
+                || p.cgroup.contains("/serve.slice/")
+        })
         .map(|p| p.pid)
         .collect();
 
@@ -827,6 +831,30 @@ mod tests {
         assert_eq!(loaded.stopped_containers, vec!["tts-bakeoff"]);
         assert_eq!(loaded.groups.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn excludes_serve_slice_processes_from_unmanaged_jobs() {
+        let procs = vec![
+            ProcEntry {
+                pid: 300,
+                ppid: 1,
+                identity: Some("/home/u/Work/worktrees/fframes-parakeet/target/debug/matchline serve".into()),
+                cmdline: "/home/u/Work/worktrees/fframes-parakeet/target/debug/matchline serve".into(),
+                cmd0: "/home/u/Work/worktrees/fframes-parakeet/target/debug/matchline".into(),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/serve.slice/jobshift-serve-mt-e2e.service".into(),
+            },
+            ProcEntry {
+                pid: 301,
+                ppid: 1,
+                identity: Some("/home/u/venvs/whisper/bin/python parakeet_run.py".into()),
+                cmdline: "/home/u/venvs/whisper/bin/python parakeet_run.py".into(),
+                cmd0: "/home/u/venvs/whisper/bin/python".into(),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/terminal.scope".into(),
+            },
+        ];
+        let pats = vec![Regex::new("parakeet").unwrap()];
+        assert_eq!(find_unmanaged_job_pids(&pats, &procs), vec![301]);
     }
 
     #[test]

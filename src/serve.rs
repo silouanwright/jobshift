@@ -1,6 +1,6 @@
 use crate::config::{Config, StatePaths};
 use crate::error::{Error, Result};
-use crate::system::LinuxSystem;
+use crate::system::{LinuxSystem, SystemInterface};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -54,6 +54,10 @@ pub struct ServerStatus {
     pub ttl_remaining_secs: Option<u64>,
     pub memory_mb: f64,
     pub swap_mb: f64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
 }
 
 pub fn validate_server_name(name: &str) -> Result<()> {
@@ -243,9 +247,23 @@ pub fn start_server(
     Ok(record)
 }
 
+pub fn is_pid_stopped_stat(stat_content: &str) -> bool {
+    stat_content
+        .rsplit_once(')')
+        .and_then(|(_, after)| after.split_whitespace().next())
+        .is_some_and(|state| matches!(state, "T" | "t"))
+}
+
+fn is_pid_stopped(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|raw| is_pid_stopped_stat(&raw))
+        .unwrap_or(false)
+}
+
 pub fn list_servers(cfg: &Config, paths: &StatePaths, prune_inactive: bool) -> Vec<ServerStatus> {
     let mut reg = load_registry(paths);
     let now = now_epoch_secs();
+    let hold = crate::game::GameHoldState::load(paths, &LinuxSystem.boot_id());
     let mut out = Vec::new();
     let mut kept = Vec::new();
 
@@ -258,6 +276,22 @@ pub fn list_servers(cfg: &Config, paths: &StatePaths, prune_inactive: bool) -> V
             read_unit_cgroup_mem_mb(&cfg.slices.serve, &rec.unit)
         } else {
             (None, None)
+        };
+        let (paused, paused_reason) = if active {
+            if let Some(pid) = main_pid {
+                let held_by_game = hold.pids.contains(&(pid as i32));
+                if held_by_game {
+                    (true, Some("game".to_string()))
+                } else if is_pid_stopped(pid) {
+                    (true, Some("stopped".to_string()))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
         };
         let memory_mb = cg_mem
             .or_else(|| show_mem.map(|b| b as f64 / (1024.0 * 1024.0)))
@@ -280,6 +314,8 @@ pub fn list_servers(cfg: &Config, paths: &StatePaths, prune_inactive: bool) -> V
             ttl_remaining_secs,
             memory_mb,
             swap_mb,
+            paused,
+            paused_reason,
         });
         kept.push(rec);
     }
@@ -378,11 +414,21 @@ pub fn format_server_table(servers: &[ServerStatus], mut w: impl Write) -> Resul
     }
     writeln!(
         w,
-        "{:<18} {:<8} {:<8} {:<10} {:<16} URL",
+        "{:<18} {:<13} {:<8} {:<10} {:<16} URL",
         "NAME", "STATE", "UPTIME", "TTL LEFT", "MEM (RAM+SWAP)"
     )?;
     for s in servers {
-        let state = if s.active { "running" } else { "stopped" };
+        let state = if !s.active {
+            "stopped"
+        } else if s.paused {
+            if s.paused_reason.as_deref() == Some("game") {
+                "paused(game)"
+            } else {
+                "paused"
+            }
+        } else {
+            "running"
+        };
         let up = format_duration_short(s.uptime_secs);
         let ttl = match s.ttl_remaining_secs {
             Some(rem) => format_duration_short(rem),
@@ -396,7 +442,7 @@ pub fn format_server_table(servers: &[ServerStatus], mut w: impl Write) -> Resul
         let url = s.url.as_deref().unwrap_or("-");
         writeln!(
             w,
-            "{:<18} {:<8} {:<8} {:<10} {:<16} {}",
+            "{:<18} {:<13} {:<8} {:<10} {:<16} {}",
             s.name, state, up, ttl, mem, url
         )?;
     }
@@ -457,6 +503,8 @@ mod tests {
             ttl_remaining_secs: Some(13795),
             memory_mb: 128.4,
             swap_mb: 42.1,
+            paused: false,
+            paused_reason: None,
         };
         let mut buf = Vec::new();
         format_server_table(&[row], &mut buf)?;
@@ -464,6 +512,38 @@ mod tests {
         assert!(out.contains("astro-dev"));
         assert!(out.contains("http://127.0.0.1:4391"));
         assert!(out.contains("128M+42M"));
+        Ok(())
+    }
+
+    #[test]
+    fn detects_stopped_proc_stat_states_and_formats_paused_server() -> Result<()> {
+        assert!(is_pid_stopped_stat("1234 (my server) T 1 2 3"));
+        assert!(is_pid_stopped_stat("1234 (a (b)) t 1 2 3"));
+        assert!(!is_pid_stopped_stat("1234 (matchline) S 1 2 3"));
+        assert!(!is_pid_stopped_stat("1234 (matchline) R 1 2 3"));
+        assert!(!is_pid_stopped_stat(""));
+
+        let paused_game = ServerStatus {
+            name: "mt-e2e".into(),
+            unit: "jobshift-serve-mt-e2e.service".into(),
+            url: Some("http://127.0.0.1:47391".into()),
+            cwd: PathBuf::from("/tmp"),
+            command: vec!["matchline".into()],
+            active: true,
+            main_pid: Some(1234),
+            started_at: now_epoch_secs(),
+            uptime_secs: 120,
+            ttl_secs: Some(3600),
+            ttl_remaining_secs: Some(3480),
+            memory_mb: 64.0,
+            swap_mb: 0.0,
+            paused: true,
+            paused_reason: Some("game".into()),
+        };
+        let mut buf = Vec::new();
+        format_server_table(&[paused_game], &mut buf)?;
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("paused(game)"));
         Ok(())
     }
 

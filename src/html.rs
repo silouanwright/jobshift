@@ -647,12 +647,21 @@ pub fn render_status_html(cfg: &Config, input: &HtmlRenderInput) -> String {
                     escape_html(&s.cwd.display().to_string())
                 ),
             };
+            let (badge_class, badge_text) = if s.paused {
+                if s.paused_reason.as_deref() == Some("game") {
+                    ("pill-warn", "paused: game")
+                } else {
+                    ("pill-warn", "paused")
+                }
+            } else {
+                ("pill-info", "serve")
+            };
             let _ = write!(
                 out,
                 r#"          <div class="row">
             <div class="row-main">
               <div class="row-top">
-                <span class="pill pill-info">serve</span>
+                <span class="pill {badge_class}">{badge_text}</span>
                 <span class="tname">{}</span>
               </div>
               {}
